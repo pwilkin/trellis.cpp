@@ -436,6 +436,12 @@ set_target_properties(trellis-test-uv-preset PROPERTIES BUILD_RPATH "${GGML_RPAT
 add_executable(trellis-test-uv-overlap-cover src/test_uv_overlap_cover.cpp)
 target_link_libraries(trellis-test-uv-overlap-cover PRIVATE trellis_core)
 
+add_executable(trellis-test-uv-bake src/test_uv_bake.cpp)
+target_link_libraries(trellis-test-uv-bake PRIVATE trellis_core)
+
+add_executable(trellis-test-tri-bvh src/test_tri_bvh.cpp)
+target_link_libraries(trellis-test-tri-bvh PRIVATE trellis_core)
+
 add_executable(trellis-test-uv-normal src/test_uv_normal.cpp)
 target_link_libraries(trellis-test-uv-normal PRIVATE trellis_core)
 

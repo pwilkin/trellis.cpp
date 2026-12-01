@@ -793,7 +793,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         // open cracks make the narrow-band in/out test ambiguous and leak holes into the
         // remeshed surface (ours had ~30x the reference's boundary edges without this).
         const int nh = trellis::fill_holes(mesh.verts, mesh.faces, 3e-2f);
-        if (nh) printf("      filled %d small holes -> V=%d F=%d\n", nh, mesh.V(), mesh.F());
+        if (nh > 0) printf("      filled %d small holes -> V=%d F=%d\n", nh, mesh.V(), mesh.F());
     }
     if (const char* dp = std::getenv("TRELLIS_DUMP_DECMESH")) {   // pre-remesh decoded mesh (int V,F,verts,faces) for remesh A/B
         FILE* f = fopen(dp, "wb"); if (f) { int v=mesh.V(), fc=mesh.F();

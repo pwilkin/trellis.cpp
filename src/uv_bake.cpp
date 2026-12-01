@@ -251,27 +251,83 @@ int weld_vertices(std::vector<float>& verts, std::vector<int32_t>& faces, std::v
     return welded;
 }
 
+namespace {
+
+bool vertex_index_valid(int32_t index, int vertex_count) {
+    return index >= 0 && index < vertex_count;
+}
+
+uint64_t undirected_edge_key(int a, int b) {
+    return ((uint64_t)(uint32_t)std::min(a, b) << 32) | (uint32_t)std::max(a, b);
+}
+
+// Open-addressing hash table keyed by undirected edge, with no per-entry heap
+// allocation (an unordered_map of vectors took seconds on multi-million-edge meshes).
+// Entries are never erased. Sized from the face count: a face adds at most 3 distinct
+// edges and capacity is >= 4 slots per face, so load stays <= 0.75 and probes terminate.
+template <class Payload>
+class EdgeTable {
+public:
+    struct Slot {
+        uint64_t key = kEmpty;
+        Payload  value{};
+    };
+
+    explicit EdgeTable(size_t face_count) {
+        size_t cap = 1;
+        while (cap < face_count * 4) cap <<= 1;
+        slots_.resize(cap);
+        mask_ = cap - 1;
+    }
+
+    // Returns the slot for `key`, claiming an empty one if the edge is new
+    // (a new slot's value is default-constructed).
+    Slot& find_or_insert(uint64_t key) {
+        for (size_t h = home(key);; h = (h + 1) & mask_) {
+            Slot& slot = slots_[h];
+            if (slot.key == key) return slot;
+            if (slot.key == kEmpty) { slot.key = key; return slot; }
+        }
+    }
+
+    static bool occupied(const Slot& slot) { return slot.key != kEmpty; }
+    auto begin() const { return slots_.begin(); }
+    auto end() const { return slots_.end(); }
+
+private:
+    static constexpr uint64_t kEmpty = ~0ull;   // unreachable: needs both vertex ids == 0xFFFFFFFF
+    size_t home(uint64_t key) const { return (size_t)((key * 0x9E3779B97F4A7C15ull) >> 32) & mask_; }
+
+    std::vector<Slot> slots_;
+    size_t mask_;
+};
+
+}  // namespace
+
 void clean_mesh(int V, std::vector<int32_t>& faces) {
-    (void)V;
-    // 1. drop degenerate faces (a repeated vertex -> zero area, blocks collapse)
+    // 1. drop faces with out-of-range vertex ids, and degenerate faces
+    //    (a repeated vertex -> zero area, blocks collapse)
     {
         std::vector<int32_t> kept; kept.reserve(faces.size());
         for (size_t f = 0; f + 2 < faces.size(); f += 3) {
-            int a = faces[f], b = faces[f+1], c = faces[f+2];
-            if (a != b && b != c && a != c) { kept.push_back(a); kept.push_back(b); kept.push_back(c); }
+            const int a = faces[f], b = faces[f+1], c = faces[f+2];
+            const bool in_range = vertex_index_valid(a, V) && vertex_index_valid(b, V) && vertex_index_valid(c, V);
+            if (in_range && a != b && b != c && a != c) { kept.push_back(a); kept.push_back(b); kept.push_back(c); }
         }
         faces.swap(kept);
     }
     const int F = (int)(faces.size() / 3);
     if (F == 0) return;
-    // 2. undirected edge -> incident faces
-    std::unordered_map<uint64_t, std::vector<int>> ef;
-    ef.reserve((size_t)F * 3);
-    auto ek = [](int a, int b) -> uint64_t {
-        return ((uint64_t)(uint32_t)std::min(a, b) << 32) | (uint32_t)std::max(a, b);
-    };
-    for (int f = 0; f < F; ++f)
-        for (int j = 0; j < 3; ++j) ef[ek(faces[3*f+j], faces[3*f+(j+1)%3])].push_back(f);
+    // 2. undirected edge -> up to two incident faces (cnt still counts further ones)
+    struct EdgeFaces { int f0 = -1, f1 = -1, cnt = 0; };
+    EdgeTable<EdgeFaces> edges(F);
+    for (int f = 0; f < F; ++f) {
+        for (int j = 0; j < 3; ++j) {
+            EdgeFaces& e = edges.find_or_insert(undirected_edge_key(faces[3*f+j], faces[3*f+(j+1)%3])).value;
+            if (e.cnt == 0) e.f0 = f; else if (e.cnt == 1) e.f1 = f;
+            ++e.cnt;
+        }
+    }
     // 3. BFS flood; flip faces to a consistent winding across manifold (exactly-2-face) edges.
     // Non-manifold / boundary edges are not crossed, so orientation stays locally consistent.
     std::vector<char> vis(F, 0), flip(F, 0);
@@ -285,9 +341,10 @@ void clean_mesh(int V, std::vector<int32_t>& faces) {
             if (flip[f]) std::swap(v[1], v[2]);
             for (int j = 0; j < 3; ++j) {
                 int a = v[j], b = v[(j+1)%3];
-                auto it = ef.find(ek(a, b));
-                if (it == ef.end() || it->second.size() != 2) continue;
-                int g = it->second[0] == f ? it->second[1] : it->second[0];
+                // every edge of every face was inserted above, so this only looks up
+                const EdgeFaces& e = edges.find_or_insert(undirected_edge_key(a, b)).value;
+                if (e.cnt != 2) continue;
+                const int g = e.f0 == f ? e.f1 : e.f0;
                 if (vis[g]) continue;
                 bool same = false;   // g traverses this edge the SAME way as f's corrected winding?
                 for (int k = 0; k < 3; ++k)
@@ -440,25 +497,30 @@ int drop_small_components(std::vector<float>& verts, std::vector<int32_t>& faces
 int fill_holes(std::vector<float>& verts, std::vector<int32_t>& faces, float max_perimeter) {
     const size_t F = faces.size() / 3;
     if (F == 0) return 0;
-    // count undirected edge uses; remember one directed representative
-    std::unordered_map<uint64_t, std::pair<int,uint64_t>> euse;   // key -> {count, directed (u<<32|v)}
-    euse.reserve(F * 2);
-    auto ekey = [](int a, int b) -> uint64_t { if (a > b) { int t = a; a = b; b = t; } return ((uint64_t)(uint32_t)a << 32) | (uint32_t)b; };
+    const int V = (int)(verts.size() / 3);
+    if (!std::all_of(faces.begin(), faces.end(), [V](int32_t i) { return vertex_index_valid(i, V); })) {
+        printf("  fill_holes: skipped, face index outside [0,%d)\n", V);
+        return -1;
+    }
+    // count uses of each undirected edge; remember one directed representative
+    struct EdgeUse { int cnt = 0; uint64_t dir = 0; };   // dir = (u << 32) | v
+    EdgeTable<EdgeUse> edges(F);
     for (size_t f = 0; f < F; ++f) {
         const int32_t* t = &faces[3*f];
         for (int k = 0; k < 3; ++k) {
             const int u = t[k], v = t[(k+1)%3];
-            auto& e = euse[ekey(u, v)];
-            ++e.first; e.second = ((uint64_t)(uint32_t)u << 32) | (uint32_t)v;
+            EdgeUse& use = edges.find_or_insert(undirected_edge_key(u, v)).value;
+            ++use.cnt;
+            use.dir = ((uint64_t)(uint32_t)u << 32) | (uint32_t)v;
         }
     }
     // rim successor map: boundary edge (u,v) is traversed v->u, so nxt[v] = u
     std::unordered_map<int,int> nxt;
-    for (auto& kv : euse)
-        if (kv.second.first == 1) {
-            const int u = (int)(kv.second.second >> 32), v = (int)(kv.second.second & 0xFFFFFFFF);
-            if (!nxt.emplace(v, u).second) nxt[v] = INT32_MIN;   // non-manifold junction: poison
-        }
+    for (const auto& slot : edges) {
+        if (!EdgeTable<EdgeUse>::occupied(slot) || slot.value.cnt != 1) continue;
+        const int u = (int)(slot.value.dir >> 32), v = (int)(slot.value.dir & 0xFFFFFFFF);
+        if (!nxt.emplace(v, u).second) nxt[v] = INT32_MIN;   // non-manifold junction: poison
+    }
     int filled = 0;
     std::unordered_map<int,char> visited;
     std::vector<int> loop;

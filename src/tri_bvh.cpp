@@ -3,6 +3,9 @@
 #include <cmath>
 #include <cstring>
 #include <cstdio>
+#include <stdexcept>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 
 namespace trellis {
@@ -22,7 +25,7 @@ void closest_on_tri(const float* p, const float* a, const float* b, const float*
     const float d3 = dot3(ab, bp), d4 = dot3(ac, bp);
     if (d3 >= 0.f && d4 <= d3) { std::memcpy(out, b, 12); return; }
     const float vc = d1*d4 - d3*d2;
-    if (vc <= 0.f && d1 >= 0.f && d3 <= 0.f) {
+    if (vc <= 0.f && d1 >= 0.f && d3 < 0.f) {   // d3 < 0 skips a zero-length edge (a == b)
         const float v = d1 / (d1 - d3);
         for (int k = 0; k < 3; ++k) out[k] = a[k] + v*ab[k];
         return;
@@ -32,13 +35,13 @@ void closest_on_tri(const float* p, const float* a, const float* b, const float*
     const float d5 = dot3(ab, cp), d6 = dot3(ac, cp);
     if (d6 >= 0.f && d5 <= d6) { std::memcpy(out, c, 12); return; }
     const float vb = d5*d2 - d1*d6;
-    if (vb <= 0.f && d2 >= 0.f && d6 <= 0.f) {
+    if (vb <= 0.f && d2 >= 0.f && d6 < 0.f) {   // a == c
         const float w = d2 / (d2 - d6);
         for (int k = 0; k < 3; ++k) out[k] = a[k] + w*ac[k];
         return;
     }
     const float va = d3*d6 - d5*d4;
-    if (va <= 0.f && (d4 - d3) >= 0.f && (d5 - d6) >= 0.f) {
+    if (va <= 0.f && (d4 - d3) >= 0.f && (d5 - d6) >= 0.f && (d4 - d3) + (d5 - d6) > 0.f) {   // b == c
         const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
         for (int k = 0; k < 3; ++k) out[k] = b[k] + w*(c[k]-b[k]);
         return;
@@ -73,21 +76,58 @@ inline float box_dist2(const float* p, const float* bmin, const float* bmax) {
     return d2;
 }
 
+// Face ids come from decoded or loaded meshes, so reject out-of-range ones before
+// they are used to index verts.
+void require_valid_face_indices(const int32_t* faces, int64_t F, int64_t V) {
+    for (int64_t i = 0; i < 3 * F; ++i)
+        if (faces[i] < 0 || faces[i] >= V) throw std::invalid_argument("TriBvh::build: face vertex index out of range");
+}
+
+// Fills prim (identity order), centroids (3/tri) and AABBs (min xyz, max xyz per tri).
+// Computed once so each node's bounds scan reads tri_bb sequentially instead of
+// re-fetching 3 random vertices per triangle at every tree level.
+void compute_triangle_bounds(const float* verts, const int32_t* faces, int64_t F,
+                             std::vector<int32_t>& prim, std::vector<float>& cent, std::vector<float>& tri_bb) {
+    auto process_range = [&](int64_t begin, int64_t end) {
+        for (int64_t f = begin; f < end; ++f) {
+            prim[f] = (int32_t)f;
+            const float* p[3] = { &verts[3*(size_t)faces[3*f]], &verts[3*(size_t)faces[3*f+1]], &verts[3*(size_t)faces[3*f+2]] };
+            for (int k = 0; k < 3; ++k) {
+                cent[3*f+k]     = (p[0][k] + p[1][k] + p[2][k]) / 3.f;
+                tri_bb[6*f+k]   = std::min({p[0][k], p[1][k], p[2][k]});
+                tri_bb[6*f+3+k] = std::max({p[0][k], p[1][k], p[2][k]});
+            }
+        }
+    };
+    const int64_t kMinParallelTris = 50000;
+    const int64_t workers = F < kMinParallelTris ? 1 : (int64_t)std::max(1u, std::thread::hardware_concurrency());
+    const int64_t chunk = (F + workers - 1) / workers;
+    std::vector<std::thread> threads;
+    threads.reserve((size_t)workers);
+    int64_t begin = 0;
+    try {
+        for (; begin < F; begin += chunk)
+            threads.emplace_back(process_range, begin, std::min(F, begin + chunk));
+    } catch (const std::system_error&) {
+        // Out of threads: destroying a joinable std::thread would terminate, so join below
+        // and finish the unstarted range here.
+    }
+    if (begin < F) process_range(begin, F);
+    for (auto& th : threads) th.join();
+}
+
 }  // namespace
 
 TriBvh TriBvh::build(const float* verts, int64_t V, const int32_t* faces, int64_t F) {
-    (void)V;
+    require_valid_face_indices(faces, F, V);
     TriBvh t;
     t.verts_ = verts;
     t.faces_ = faces;
     if (F == 0) return t;
     t.prim_.resize((size_t)F);
     std::vector<float> cent((size_t)F * 3);
-    for (int64_t f = 0; f < F; ++f) {
-        t.prim_[f] = (int32_t)f;
-        for (int k = 0; k < 3; ++k)
-            cent[3*f+k] = (verts[3*faces[3*f]+k] + verts[3*faces[3*f+1]+k] + verts[3*faces[3*f+2]+k]) / 3.f;
-    }
+    std::vector<float> tri_bb((size_t)F * 6);
+    compute_triangle_bounds(verts, faces, F, t.prim_, cent, tri_bb);
     // The old 2*F reserve is a severe over-allocation on giant decoded meshes.
     // With leaf size 4 the balanced tree needs far fewer nodes; compute the exact
     // count so vector growth never creates a second multi-GiB copy either.
@@ -96,7 +136,8 @@ TriBvh TriBvh::build(const float* verts, int64_t V, const int32_t* faces, int64_
     if (F >= 1000000) {
         const double work_gib = ((double)node_need * sizeof(Node) +
                                  (double)F * sizeof(int32_t) +
-                                 (double)F * 3.0 * sizeof(float)) / (1024.0*1024.0*1024.0);
+                                 (double)F * 3.0 * sizeof(float) +
+                                 (double)F * 6.0 * sizeof(float)) / (1024.0*1024.0*1024.0);
         printf("  [bvh-mem] F=%lld nodes=%zu build-working~%.2f GiB\n",
                (long long)F, node_need, work_gib);
         fflush(stdout);
@@ -111,13 +152,10 @@ TriBvh TriBvh::build(const float* verts, int64_t V, const int32_t* faces, int64_
         Node& n0 = t.nodes_[s.node];
         float bmin[3] = {1e30f, 1e30f, 1e30f}, bmax[3] = {-1e30f, -1e30f, -1e30f};
         for (int32_t i = s.begin; i < s.end; ++i) {
-            const int32_t f = t.prim_[i];
-            for (int j = 0; j < 3; ++j) {
-                const float* v = &verts[3*faces[3*f+j]];
-                for (int k = 0; k < 3; ++k) {
-                    bmin[k] = std::min(bmin[k], v[k]);
-                    bmax[k] = std::max(bmax[k], v[k]);
-                }
+            const float* bb = &tri_bb[6 * (size_t)t.prim_[i]];
+            for (int k = 0; k < 3; ++k) {
+                bmin[k] = std::min(bmin[k], bb[k]);
+                bmax[k] = std::max(bmax[k], bb[3+k]);
             }
         }
         std::memcpy(n0.bmin, bmin, 12);
