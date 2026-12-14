@@ -8,7 +8,7 @@
 //                   -> model/gltf-binary, or JSON {"error": "..."} on failure.
 
 import { apiBase, loadConfig } from "./config";
-import type { ExtraView, GenParams } from "./types";
+import type { ExtraFiles, ExtraView, GenParams, ServerCapabilities } from "./types";
 
 async function base(): Promise<string> {
   return apiBase(await loadConfig());
@@ -22,6 +22,20 @@ export async function health(timeoutMs = 2000): Promise<boolean> {
     return res.ok && (await res.text()).trim() === "ok";
   } catch {
     return false;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+export async function capabilities(timeoutMs = 2000): Promise<ServerCapabilities | null> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${await base()}/capabilities`, { signal: ctrl.signal, cache: "no-store" });
+    if (!res.ok) return null;
+    return (await res.json()) as ServerCapabilities;
+  } catch {
+    return null;
   } finally {
     clearTimeout(t);
   }
@@ -116,21 +130,53 @@ export async function toPng(image: Blob): Promise<Blob> {
 }
 
 /** trellis-server maps bg_removal: "auto" keeps the server default (no field). */
-function toForm(image: Blob, p: GenParams, views: ExtraView[]): FormData {
+function toForm(image: Blob, p: GenParams, views: ExtraView[], extra?: ExtraFiles): FormData {
   const fd = new FormData();
+  const mode = p.model ?? "trellis";
   fd.append("image", image, "input.png");
-  if (views.length) {
+  if (mode === "trellis" && views.length) {
     views.forEach((v, i) => fd.append("image", v.image, `view${i + 1}.png`));
     fd.append("azimuths", [p.mainAz ?? 0, ...views.map((v) => v.az)].map(String).join(","));
     fd.append("elevations", [p.mainEl ?? 0, ...views.map((v) => v.el)].map(String).join(","));
     if (p.blendTempOverride !== undefined) fd.append("blend_temp", String(p.blendTempOverride));
     if (p.frontAxisOverride) fd.append("front_axis", p.frontAxisOverride);
   }
+  if (mode === "direct3d" || mode === "pixal3d" || mode === "trellis") {
+    fd.append("model", mode);
+  }
   fd.append("seed", String(p.seed));
   fd.append("resolution", String(p.resolution));
   if (p.bgRemoval !== "auto") fd.append("bg_removal", p.bgRemoval);
   fd.append("uv", p.uv);
-  if (!p.texture) fd.append("texture", "off");
+  const textured = mode === "texture-mesh" ? true : p.texture;
+  if (!textured) fd.append("texture", "off");
+  if (textured && p.texRes && p.texRes !== "auto") {
+    fd.append("tex_res", String(p.texRes));
+  }
+  if (mode === "texture-mesh" && extra?.textureMesh) {
+    fd.append("texture_mesh", extra.textureMesh, extra.textureMesh.name || "mesh.glb");
+  }
+  if (mode === "direct3d") {
+    if (p.d3dSteps !== undefined && p.d3dSteps > 0) fd.append("d3d_steps", String(p.d3dSteps));
+    if (p.d3dCfg !== undefined && p.d3dCfg >= 0) fd.append("d3d_cfg", String(p.d3dCfg));
+    if (p.d3dMaxTokens !== undefined && p.d3dMaxTokens > 0) fd.append("d3d_max_tokens", String(p.d3dMaxTokens));
+    if (extra?.coarseMesh) fd.append("coarse_mesh", extra.coarseMesh, extra.coarseMesh.name || "coarse.glb");
+    if (extra?.geomImage) fd.append("geom_image", extra.geomImage, "geom.png");
+  }
+  if (mode === "pixal3d") {
+    if (p.fov !== undefined && p.fov > 0) fd.append("fov", String(p.fov));
+    if (p.meshScale !== undefined && p.meshScale > 0) fd.append("mesh_scale", String(p.meshScale));
+    if (p.extendPixel !== undefined && p.extendPixel >= 0) fd.append("extend_pixel", String(p.extendPixel));
+  }
+  if (p.retopo && textured) {
+    fd.append("retopo", "on");
+    if (p.retopoGrid) fd.append("retopo_grid", String(p.retopoGrid));
+    if (p.retopoFirstFaces !== undefined) fd.append("retopo_first_faces", String(p.retopoFirstFaces));
+    if (p.retopoFinalFaces !== undefined) fd.append("retopo_final_faces", String(p.retopoFinalFaces));
+    if (p.retopoAtlas) fd.append("retopo_atlas", String(p.retopoAtlas));
+    if (p.retopoNoWeldFill) fd.append("retopo_no_weld_fill", "on");
+    if (p.retopoDualPbr) fd.append("retopo_dual_pbr", "on");
+  }
   return fd;
 }
 
@@ -189,25 +235,39 @@ export async function generate(
   image: Blob,
   params: GenParams,
   views: ExtraView[] = [],
+  extra?: ExtraFiles,
   signal?: AbortSignal,
   hooks: GenerateHooks = {},
 ): Promise<GenerateResult> {
   const url = await base();
-  if (views.length) {
+  const activeViews = (params.model ?? "trellis") === "trellis" ? views : [];
+  if (activeViews.length) {
     const res = await fetch(`${url}/capabilities`, { signal, cache: "no-store" });
     if (!res.ok && res.status !== 404 && res.status !== 405) {
       throw new Error(await errorOf(res, `Could not check server capabilities (HTTP ${res.status}).`));
     }
-    const capabilities = res.ok ? await res.json().catch(() => null) : null;
-    if (capabilities?.multiview !== true) {
+    const caps = res.ok ? await res.json().catch(() => null) : null;
+    if (caps?.multiview !== true) {
       throw new Error("Update trellis-server for multi-view generation, or use a single image.");
     }
   }
-  const pngs = await Promise.all([image, ...views.map((v) => v.image)].map(prepareImage));
-  const form = () => toForm(pngs[0], params, views.map((v, i) => ({ ...v, image: pngs[i + 1] })));
+  const pngs = await Promise.all([image, ...activeViews.map((v) => v.image)].map(prepareImage));
+  const preparedExtra: ExtraFiles | undefined = extra
+    ? {
+        ...extra,
+        geomImage: extra.geomImage ? await prepareImage(extra.geomImage) : null,
+      }
+    : undefined;
+  const form = () =>
+    toForm(
+      pngs[0],
+      params,
+      activeViews.map((v, i) => ({ ...v, image: pngs[i + 1] })),
+      preparedExtra,
+    );
 
   const sub = await fetch(`${url}/jobs`, { method: "POST", body: form(), signal });
-  if (!views.length && (sub.status === 404 || sub.status === 405)) {
+  if (!activeViews.length && (sub.status === 404 || sub.status === 405)) {
     // Server predates the job API: one synchronous request.
     const res = await fetch(`${url}/generate`, { method: "POST", body: form(), signal });
     if (!res.ok) throw new Error(await errorOf(res, `generation failed (HTTP ${res.status})`));

@@ -234,22 +234,25 @@ void simplify_round(std::vector<float>& verts, int& V, std::vector<int32_t>& fac
     if (collision_guard && !winners.empty()) {
         const TriBvh tree = TriBvh::build(verts.data(), V, faces.data(), F);
         std::vector<int32_t> affected((size_t)F, -1);
+        std::vector<uint8_t> face_deleted((size_t)F, 0);
+        std::vector<float> cur_verts = verts;
         struct Query {
-            const std::vector<float>* verts;
+            const std::vector<float>* cur_verts;
             const std::vector<int32_t>* faces;
             const std::vector<int32_t>* affected;
+            const std::vector<uint8_t>* face_deleted;
             int32_t stamp;
             Triangle3 triangle;
             bool collision = false;
         };
         const auto visit = [](void* pointer, int32_t face) -> bool {
             auto& query = *static_cast<Query*>(pointer);
-            if ((*query.affected)[face] == query.stamp) return true;
+            if ((*query.affected)[face] == query.stamp || (*query.face_deleted)[face]) return true;
             Triangle3 other{};
             for (int j = 0; j < 3; ++j) {
                 int32_t vertex = (*query.faces)[3*face+j];
                 for (int k = 0; k < 3; ++k)
-                    other[j][k] = (*query.verts)[3*vertex+k];
+                    other[j][k] = (*query.cur_verts)[3*vertex+k];
             }
             if (triangles_overlap_interior(inset_triangle(query.triangle), inset_triangle(other))) {
                 query.collision = true;
@@ -265,11 +268,17 @@ void simplify_round(std::vector<float>& verts, int& V, std::vector<int32_t>& fac
             }
             const int t = winners[i];
             const int e0 = (int)(edges[t] >> 32), e1 = (int)(edges[t] & 0xffffffffu);
+            const V3 p0 = vat(e0), p1 = vat(e1), pn = vnew[t];
+            auto dist3 = [](const V3& a, const V3& b) {
+                const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+                return std::sqrt(dx * dx + dy * dy + dz * dz);
+            };
+            const float pad = std::max(dist3(pn, p0), dist3(pn, p1)) + 1e-5f;
             const int32_t stamp = (int32_t)i;
             for (int endpoint : {e0,e1})
                 for (int j = off[endpoint]; j < off[endpoint+1]; ++j)
                     affected[v2f[j]] = stamp;
-            Query query{&verts, &faces, &affected, stamp, {}, false};
+            Query query{&cur_verts, &faces, &affected, &face_deleted, stamp, {}, false};
             std::vector<Triangle3> proposed;
             for (int endpoint : {e0,e1}) {
                 for (int j = off[endpoint]; j < off[endpoint+1]; ++j) {
@@ -283,14 +292,18 @@ void simplify_round(std::vector<float>& verts, int& V, std::vector<int32_t>& fac
                     float bmin[3] = {1e30f,1e30f,1e30f}, bmax[3] = {-1e30f,-1e30f,-1e30f};
                     for (int corner = 0; corner < 3; ++corner) {
                         const int vertex = faces[3*face+corner];
-                        const V3 point = vertex == e0 || vertex == e1 ? vnew[t] : vat(vertex);
-                        const float values[3] = {point.x,point.y,point.z};
+                        const float values[3] = {
+                            vertex == e0 || vertex == e1 ? pn.x : cur_verts[3*vertex],
+                            vertex == e0 || vertex == e1 ? pn.y : cur_verts[3*vertex+1],
+                            vertex == e0 || vertex == e1 ? pn.z : cur_verts[3*vertex+2],
+                        };
                         for (int k = 0; k < 3; ++k) {
                             triangle[corner][k] = values[k];
                             bmin[k] = std::min(bmin[k], values[k]);
                             bmax[k] = std::max(bmax[k], values[k]);
                         }
                     }
+                    for (int k = 0; k < 3; ++k) { bmin[k] -= pad; bmax[k] += pad; }
                     query.triangle = triangle;
                     if (!tree.visit_overlapping(bmin, bmax, visit, &query)) {
                         query.collision = true;
@@ -307,7 +320,16 @@ void simplify_round(std::vector<float>& verts, int& V, std::vector<int32_t>& fac
                 }
                 if (query.collision) break;
             }
-            if (query.collision) { permitted[i] = 0; ++rejected; }
+            if (query.collision) {
+                permitted[i] = 0; ++rejected;
+            } else {
+                cur_verts[3*e0] = pn.x; cur_verts[3*e0+1] = pn.y; cur_verts[3*e0+2] = pn.z;
+                cur_verts[3*e1] = pn.x; cur_verts[3*e1+1] = pn.y; cur_verts[3*e1+2] = pn.z;
+                for (int j = off[e0]; j < off[e0+1]; ++j) {
+                    const int f = v2f[j];
+                    if (faces[3*f] == e1 || faces[3*f+1] == e1 || faces[3*f+2] == e1) face_deleted[f] = 1;
+                }
+            }
         }
         std::printf("  qem collision guard: candidates=%zu rejected=%zu\n", winners.size(), rejected);
     }

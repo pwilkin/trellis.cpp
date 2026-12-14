@@ -50,7 +50,28 @@
 
         <div class="controls">
           <label class="ctl">
-            <span>Resolution</span>
+            <span>Model / Mode</span>
+            <select id="ctl-model">
+              <option value="trellis" selected>TRELLIS.2 (image → 3D)</option>
+              <option value="direct3d">Direct3D-V3 (high-detail surface)</option>
+              <option value="pixal3d">Pixal3D (view-aligned)</option>
+              <option value="texture-mesh">Texture existing mesh</option>
+            </select>
+            <div id="model-hint" class="ctl-hint hidden"></div>
+          </label>
+
+          <div id="target-mesh-wrap" class="ctl hidden">
+            <span>Target mesh (.glb / .gltf / .obj / .ply)</span>
+            <div class="file-row">
+              <button id="target-mesh-btn" type="button" class="tool-btn">Choose mesh…</button>
+              <span id="target-mesh-name" class="file-name muted">None selected</span>
+              <button id="target-mesh-clear" type="button" class="link-btn hidden">Clear</button>
+            </div>
+            <input id="target-mesh-input" type="file" accept=".glb,.gltf,.obj,.ply" hidden />
+          </div>
+
+          <label class="ctl">
+            <span id="ctl-res-label">Resolution</span>
             <select id="ctl-res">
               <option value="512">512 · light</option>
               <option value="1024" selected>1024 · cascade</option>
@@ -65,24 +86,136 @@
               <option value="threshold">threshold</option>
             </select>
           </label>
-          <label class="ctl">
-            <span>UV unwrap</span>
-            <select id="ctl-uv">
-              <option value="xatlas" selected>xatlas</option>
-              <option value="box">box (faster)</option>
-            </select>
-          </label>
-          <label class="ctl">
+          <label id="ctl-tex-wrap" class="ctl">
             <span>Texture</span>
             <select id="ctl-tex">
-              <option value="on" selected>on</option>
-              <option value="off">off (geometry only)</option>
+              <option value="on" selected>on (PBR)</option>
+              <option value="off">off (geometry / clay only)</option>
             </select>
           </label>
+          <div id="tex-opts" class="ctl-group">
+            <label class="ctl">
+              <span>UV unwrap</span>
+              <select id="ctl-uv">
+                <option value="xatlas" selected>xatlas</option>
+                <option value="box">box (faster)</option>
+              </select>
+            </label>
+            <label class="ctl">
+              <span>Texture PBR resolution</span>
+              <select id="ctl-tex-res">
+                <option value="auto" selected>auto</option>
+                <option value="512">512</option>
+                <option value="1024">1024</option>
+              </select>
+            </label>
+          </div>
           <label class="ctl">
             <span>Seed</span>
             <input id="ctl-seed" type="number" min="0" step="1" value="42" />
           </label>
+
+          <details id="d3d-wrap" class="adv hidden">
+            <summary>Direct3D-V3 options</summary>
+            <div class="ctl">
+              <span>Coarse mesh (optional; auto Stage-1 if blank)</span>
+              <div class="file-row">
+                <button id="coarse-mesh-btn" type="button" class="tool-btn">Choose mesh…</button>
+                <span id="coarse-mesh-name" class="file-name muted">Auto (TRELLIS.2 Stage-1)</span>
+                <button id="coarse-mesh-clear" type="button" class="link-btn hidden">Clear</button>
+              </div>
+              <input id="coarse-mesh-input" type="file" accept=".glb,.gltf,.obj,.ply" hidden />
+            </div>
+            <div class="ctl">
+              <span>Geometry image (optional; defaults to main image)</span>
+              <div class="file-row">
+                <button id="geom-img-btn" type="button" class="tool-btn">Choose image…</button>
+                <span id="geom-img-name" class="file-name muted">Same as main image</span>
+                <button id="geom-img-clear" type="button" class="link-btn hidden">Clear</button>
+              </div>
+              <input id="geom-img-input" type="file" accept="image/*" hidden />
+            </div>
+            <div class="ctl-grid">
+              <label class="ctl">
+                <span>Steps</span>
+                <input id="ctl-d3d-steps" type="number" min="1" max="50" step="1" value="10" />
+              </label>
+              <label class="ctl">
+                <span>CFG</span>
+                <input id="ctl-d3d-cfg" type="number" min="0" max="20" step="0.5" value="7" />
+              </label>
+            </div>
+            <label class="ctl">
+              <span>Max patches / stage</span>
+              <input id="ctl-d3d-max-tokens" type="number" min="1000" max="200000" step="1000" value="20000" />
+            </label>
+          </details>
+
+          <details id="pixal3d-wrap" class="adv hidden">
+            <summary>Pixal3D camera</summary>
+            <div class="ctl-grid">
+              <label class="ctl">
+                <span>FOV (deg)</span>
+                <input id="ctl-fov" type="number" min="1" max="179" step="0.5" placeholder="49.13" />
+              </label>
+              <label class="ctl">
+                <span>Mesh scale</span>
+                <input id="ctl-mesh-scale" type="number" min="0.1" max="5" step="0.05" placeholder="1.0" />
+              </label>
+            </div>
+            <label class="ctl">
+              <span>Extend border (px)</span>
+              <input id="ctl-extend-pixel" type="number" min="0" max="256" step="1" placeholder="0" />
+            </label>
+          </details>
+
+          <details id="retopo-section" class="adv">
+            <summary>Quad Retopology &amp; Atlas</summary>
+            <label class="ctl-check">
+              <input id="ctl-retopo" type="checkbox" />
+              <span>Enable gated quad retopo + exact-UV atlas</span>
+            </label>
+            <div id="retopo-hint" class="ctl-hint hidden"></div>
+            <div id="retopo-fields" class="ctl-group hidden">
+              <div class="ctl-grid">
+                <label class="ctl">
+                  <span>Grid</span>
+                  <select id="ctl-retopo-grid">
+                    <option value="512" selected>512</option>
+                    <option value="1024">1024</option>
+                    <option value="1536">1536</option>
+                  </select>
+                </label>
+                <label class="ctl">
+                  <span>Atlas (px)</span>
+                  <select id="ctl-retopo-atlas">
+                    <option value="1024">1024</option>
+                    <option value="2048">2048</option>
+                    <option value="4096" selected>4096</option>
+                  </select>
+                </label>
+              </div>
+              <div class="ctl-grid">
+                <label class="ctl">
+                  <span>First faces (0=auto)</span>
+                  <input id="ctl-retopo-first" type="number" min="0" step="1000" value="0" />
+                </label>
+                <label class="ctl">
+                  <span>Final faces</span>
+                  <input id="ctl-retopo-final" type="number" min="500" step="5000" value="50000" />
+                </label>
+              </div>
+              <label class="ctl-check">
+                <input id="ctl-retopo-noweld" type="checkbox" />
+                <span>Skip initial weld/fill</span>
+              </label>
+              <label class="ctl-check">
+                <input id="ctl-retopo-dual" type="checkbox" />
+                <span>Dual PBR (512 primary + 1024 quad bake)</span>
+              </label>
+            </div>
+          </details>
+
           <details id="mv-adv" class="adv hidden">
             <summary>Multi-view blending</summary>
             <label class="ctl">

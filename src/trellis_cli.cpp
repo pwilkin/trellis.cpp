@@ -13,6 +13,8 @@
 #include "mesh_io.h"
 #include "mesh_voxelize.h"
 #include "shape_encoder.h"
+#include "direct3d_geom.h"
+#include "direct3d_dit.h"
 #include "gguf.h"   // flow_model_resolution: read a flow's config without loading its weights
 #include "ss_decoder.h"
 #include "shape_decoder.h"
@@ -87,6 +89,731 @@ static const float SHAPE_MEAN[32]={0.781296f,0.018091f,-0.495192f,-0.558457f,1.0
 static const float SHAPE_STD[32]={5.972266f,4.706852f,5.445010f,5.209927f,5.320220f,4.547237f,5.020802f,5.444004f,5.226681f,5.683095f,4.831436f,5.286469f,5.652043f,5.367606f,5.525084f,4.730578f,4.805265f,5.124013f,5.530808f,5.619001f,5.103930f,5.417670f,5.269677f,5.547194f,5.634698f,5.235274f,6.110351f,5.511298f,6.237273f,4.879207f,5.347008f,5.405691f};
 static const float TEX_MEAN[32]={3.501659f,2.212398f,2.226094f,0.251093f,-0.026248f,-0.687364f,0.439898f,-0.928075f,0.029398f,-0.339596f,-0.869527f,1.038479f,-0.972385f,0.126042f,-1.129303f,0.455149f,-1.209521f,2.069067f,0.544735f,2.569128f,-0.323407f,2.293000f,-1.925608f,-1.217717f,1.213905f,0.971588f,-0.023631f,0.106750f,2.021786f,0.250524f,-0.662387f,-0.768862f};
 static const float TEX_STD[32]={2.665652f,2.743913f,2.765121f,2.595319f,3.037293f,2.291316f,2.144656f,2.911822f,2.969419f,2.501689f,2.154811f,3.163343f,2.621215f,2.381943f,3.186697f,3.021588f,2.295916f,3.234985f,3.233086f,2.260140f,2.874801f,2.810596f,3.292720f,2.674999f,2.680878f,2.372054f,2.451546f,2.353556f,2.995195f,2.379849f,2.786195f,2.775190f};
+
+// Shared background-removal helper for single-image pipelines (Direct3D-V3 and --texture-mesh),
+// mirroring the GPU -> CPU -> threshold fallback of the main multi-view loop.
+static std::vector<unsigned char> make_cutout(const std::string& img, const std::string& M,
+                                              int gpu, int birefnet_mode, bool bg_on_cpu, int& cut_sz) {
+    bool birefnet = birefnet_mode == 1;
+    if (birefnet_mode < 0) {
+        if (trellis::image_has_alpha(img)) {
+            birefnet = false;
+        } else {
+            FILE* bf = fopen((M + "/birefnet.gguf").c_str(), "rb");
+            if (bf) { fclose(bf); birefnet = true; }
+            else printf("      (birefnet.gguf not found -- falling back to threshold matte)\n");
+        }
+    }
+    if (!birefnet) return trellis::threshold_cutout(img, cut_sz);
+
+    trellis::Model bm;
+    bool bm_cpu = false;
+    struct BmGuard { trellis::Model& m; ~BmGuard() { m.free(); } } guard{bm};
+    auto load_bm = [&](bool on_cpu) {
+        bm.free();
+        const std::string saved = trellis::g_backend;
+        if (on_cpu) trellis::g_backend = "CPU";
+        try { bm = trellis::Model::load(M + "/birefnet.gguf", on_cpu ? -1 : gpu); }
+        catch (...) { trellis::g_backend = saved; throw; }
+        trellis::g_backend = saved;
+        bm_cpu = ggml_backend_is_cpu(bm.backend);
+    };
+    std::vector<unsigned char> cutout;
+    try {
+        load_bm(bg_on_cpu);
+        cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz);
+    } catch (const trellis::BirefnetAllocError& e) {
+        printf("      %s\n", e.what());
+        if (!bm_cpu) {
+            printf("      -> retrying BiRefNet on the CPU backend (same matte, slower)\n"); fflush(stdout);
+            try { load_bm(true); cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz); }
+            catch (const std::exception& e2) { printf("      %s\n", e2.what()); }
+        }
+        if (cutout.empty()) {
+            if (birefnet_mode == 1) throw;
+            printf("      -> falling back to the threshold matte; bright highlights may punch holes\n"); fflush(stdout);
+            cutout = trellis::threshold_cutout(img, cut_sz);
+        }
+    }
+    return cutout;
+}
+
+// Shared postprocess + export for all textured pipelines (TRELLIS.2, Pixal3D, Direct3D-V3,
+// --texture-mesh): --dump-post, --retopo (trellis-retopo-atlas), or watertight narrow-band DC
+// remesh -> QEM decimation -> optional normal map -> xatlas/box-UV PBR bake -> GLB (+ PLY).
+static int export_textured_mesh(trellis::Mesh& mesh,
+                                int geom_res,
+                                const std::vector<std::array<int,3>>& pbr_coords,
+                                const std::vector<float>& pbr6,
+                                int pbr_res,
+                                const std::vector<std::array<int,3>>* dual_pbr_coords,
+                                const std::vector<float>* dual_pbr6,
+                                int dual_pbr_res,
+                                const char* dual_pbr_path,
+                                std::vector<float>& colors,
+                                const trellis::TrellisParams& cfg,
+                                bool pix,
+                                const trellis::MeshNorm* refine_norm,
+                                const std::filesystem::path& retopo_driver,
+                                const std::filesystem::path& retopo_run,
+                                uint32_t run_seed,
+                                double t0,
+                                bool allow_untextured_fallback) {
+    namespace fs = std::filesystem;
+    const std::string& outglb = cfg.output;
+    const bool cascade = cfg.cascade;
+
+    if (!cfg.dump_post.empty()) {
+        trellis::weld_vertices(mesh.verts, mesh.faces, nullptr,
+                               1.0f / ((float)geom_res * 8.0f));
+        trellis::fill_small_holes(mesh.faces);
+        trellis::TriBvh dbvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(),
+                                                      mesh.faces.data(), mesh.F());
+        const int dband = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
+        trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(),
+                                                          mesh.faces.data(), mesh.F(),
+                                                          dbvh, geom_res, dband);
+        if (rm.F() > 0) {
+            trellis::clean_mesh(rm.V(), rm.faces);
+            trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
+        }
+        const std::vector<float>&   dverts = rm.F() > 0 ? rm.verts : mesh.verts;
+        const std::vector<int32_t>& dfaces = rm.F() > 0 ? rm.faces : mesh.faces;
+        FILE* dfp = fopen(cfg.dump_post.c_str(), "wb");
+        if (!dfp) { fprintf(stderr, "cannot write %s\n", cfg.dump_post.c_str()); return 1; }
+        const int dV = (int)dverts.size() / 3, dFc = (int)dfaces.size() / 3;
+        const int Mv = pbr6.empty() ? 0 : (int)pbr_coords.size(), res = pbr_res;
+        fwrite(&dV,4,1,dfp); fwrite(&dFc,4,1,dfp); fwrite(&Mv,4,1,dfp); fwrite(&res,4,1,dfp);
+        fwrite(dverts.data(),4,(size_t)dV*3,dfp);
+        fwrite(dfaces.data(),4,(size_t)dFc*3,dfp);
+        if (Mv) {
+            for (auto& c : pbr_coords) { int xyz[3] = {c[0],c[1],c[2]}; fwrite(xyz,4,3,dfp); }
+            fwrite(pbr6.data(),4,(size_t)Mv*6,dfp);
+        }
+        fclose(dfp);
+        printf("[7/7] cleaned dump -> %s (V=%d F=%d%s, PBR=%d @res%d)\n",
+               cfg.dump_post.c_str(), dV, dFc,
+               rm.F() > 0 ? " remeshed" : " raw (remesh empty)", Mv, res);
+        printf("done in %.1fs -> %s\n", now() - t0, cfg.dump_post.c_str());
+        return 0;
+    }
+
+    printf("[7/7] write %s\n", outglb.c_str());
+    bool textured = false;
+    if (!pbr6.empty()) {
+        const bool boxuv = !cfg.xatlas;
+        const int T = cfg.tex >= 0 ? cfg.tex : (cascade ? 2048 : 1024);
+        auto dump_post = [&](const char* path) {
+            FILE* dfp = fopen(path,"wb");
+            if (!dfp) return false;
+            const int dV=mesh.V(), dFc=mesh.F(), Mv=(int)pbr_coords.size(), res=pbr_res;
+            bool ok=fwrite(&dV,4,1,dfp)==1 && fwrite(&dFc,4,1,dfp)==1 &&
+                    fwrite(&Mv,4,1,dfp)==1 && fwrite(&res,4,1,dfp)==1 &&
+                    fwrite(mesh.verts.data(),4,(size_t)dV*3,dfp)==(size_t)dV*3 &&
+                    fwrite(mesh.faces.data(),4,(size_t)dFc*3,dfp)==(size_t)dFc*3;
+            for (const auto& c : pbr_coords) {
+                int xyz[3]={c[0],c[1],c[2]};
+                ok=fwrite(xyz,4,3,dfp)==3 && ok;
+            }
+            ok=fwrite(pbr6.data(),4,(size_t)Mv*6,dfp)==(size_t)Mv*6 && ok;
+            ok=fclose(dfp)==0 && ok;
+            return ok;
+        };
+        if (const char* dp=std::getenv("TRELLIS_DUMP_POST")) {
+            if (!dump_post(dp)) {
+                fprintf(stderr,"[trellis] failed writing POST dump %s\n",dp);
+                return 1;
+            }
+            printf("      [dump] post-stage inputs -> %s\n",dp);
+        }
+        fs::path retopo_post;
+        if (cfg.retopo) {
+#if defined(__linux__) || defined(_WIN32)
+            retopo_post=retopo_run/"source.post";
+            if (!dump_post(retopo_post.string().c_str())) {
+                fprintf(stderr,"[trellis] failed writing retopo POST %s\n",retopo_post.string().c_str());
+                return 1;
+            }
+            printf("      [retopo] POST and intermediates -> %s\n",retopo_run.string().c_str());
+#endif
+        }
+        if (dual_pbr_path && *dual_pbr_path && dual_pbr_coords && dual_pbr6 && !dual_pbr6->empty()) {
+            FILE* dfp = fopen(dual_pbr_path, "wb");
+            if (!dfp) {
+                fprintf(stderr, "[trellis] cannot open dual PBR dump %s\n", dual_pbr_path);
+                return 1;
+            }
+            int dV = mesh.V(), dFc = mesh.F(), Mv = (int)dual_pbr_coords->size(), res = dual_pbr_res;
+            bool ok = fwrite(&dV,4,1,dfp)==1 && fwrite(&dFc,4,1,dfp)==1 &&
+                      fwrite(&Mv,4,1,dfp)==1 && fwrite(&res,4,1,dfp)==1 &&
+                      fwrite(mesh.verts.data(),4,(size_t)dV*3,dfp)==(size_t)dV*3 &&
+                      fwrite(mesh.faces.data(),4,(size_t)dFc*3,dfp)==(size_t)dFc*3;
+            for (const auto& c : *dual_pbr_coords) {
+                int xyz[3] = {c[0],c[1],c[2]};
+                ok = fwrite(xyz,4,3,dfp)==3 && ok;
+            }
+            ok = fwrite(dual_pbr6->data(),4,dual_pbr6->size(),dfp)==dual_pbr6->size() && ok;
+            ok = fclose(dfp)==0 && ok;
+            if (!ok) {
+                fprintf(stderr, "[trellis] failed writing dual PBR dump %s\n", dual_pbr_path);
+                return 1;
+            }
+            printf("      [dump] secondary PBR on the same geometry -> %s\n", dual_pbr_path);
+        }
+        if (std::getenv("TRELLIS_STOP_AFTER_POST_DUMP")) return 0;
+        if (cfg.retopo) {
+#if defined(__linux__) || defined(_WIN32)
+            const fs::path quad_glb=retopo_run/"model.glb";
+            std::vector<std::string> args={retopo_driver.string(),"--from-post",retopo_post.string(),
+                quad_glb.string(),std::to_string(cfg.retopo_grid),
+                std::to_string(cfg.retopo_first_faces),std::to_string(cfg.retopo_final_faces),
+                std::to_string(cfg.retopo_atlas)};
+            if (cfg.retopo_no_weld_fill) args.emplace_back("--no-weld-fill");
+#ifdef _WIN32
+            std::vector<std::pair<std::wstring,std::wstring>> child_env={
+                {L"TEMP",retopo_run.wstring()},{L"TMP",retopo_run.wstring()},
+                {L"TRELLIS_RETOPO_SEED",std::to_wstring(run_seed)},
+                {L"TRELLIS_RETOPO_COPYRIGHT",trellis::retopo_process::wide(cfg.copyright)},
+                {L"TRELLIS_RETOPO_PBR_POST",L""}};
+            if (cfg.retopo_dual_pbr && dual_pbr_path)
+                child_env.emplace_back(L"TRELLIS_RETOPO_PBR_POST",
+                    trellis::retopo_process::wide(dual_pbr_path));
+            int status=1;
+            try {
+                status=trellis::retopo_process::run(retopo_driver,
+                    {args.begin()+1,args.end()},child_env);
+            } catch (const std::exception& error) {
+                fprintf(stderr,"[trellis] cannot launch retopo driver: %s\n",error.what());
+                return 1;
+            }
+            const bool stage_ok=status==0;
+#else
+            std::vector<char*> raw;
+            for (auto& arg:args) raw.push_back(arg.data());
+            raw.push_back(nullptr);
+            extern char **environ;
+            std::vector<std::string> child_env;
+            for (char** entry=environ;*entry;++entry) {
+                const std::string value(*entry);
+                if (value.rfind("TMPDIR=",0)!=0 &&
+                    value.rfind("TRELLIS_RETOPO_SEED=",0)!=0 &&
+                    value.rfind("TRELLIS_RETOPO_COPYRIGHT=",0)!=0 &&
+                    value.rfind("TRELLIS_RETOPO_PBR_POST=",0)!=0)
+                    child_env.push_back(value);
+            }
+            child_env.push_back("TMPDIR="+retopo_run.string());
+            child_env.push_back("TRELLIS_RETOPO_SEED="+std::to_string(run_seed));
+            child_env.push_back("TRELLIS_RETOPO_COPYRIGHT="+cfg.copyright);
+            if (cfg.retopo_dual_pbr && dual_pbr_path) child_env.push_back(std::string("TRELLIS_RETOPO_PBR_POST=")+dual_pbr_path);
+            std::vector<char*> env_raw;
+            for (auto& value:child_env) env_raw.push_back(value.data());
+            env_raw.push_back(nullptr);
+            pid_t child=0;
+            const int launch=posix_spawn(&child,retopo_driver.c_str(),nullptr,nullptr,
+                                         raw.data(),env_raw.data());
+            if (launch!=0) {
+                fprintf(stderr,"[trellis] cannot launch retopo driver: %d\n",launch);
+                return 1;
+            }
+            int status=0;
+            const bool stage_ok=waitpid(child,&status,0)>=0 && WIFEXITED(status) &&
+                                WEXITSTATUS(status)==0;
+#endif
+            if (!stage_ok ||
+                !fs::is_regular_file(quad_glb) ||
+                !fs::is_regular_file(retopo_run/"model.retopo-accepted.json")) {
+                fprintf(stderr,"[trellis] retopo failed; diagnostics in %s\n",retopo_run.string().c_str());
+                return 1;
+            }
+            std::error_code ec;
+            fs::path destination=fs::absolute(outglb);
+            fs::create_directories(destination.parent_path(),ec);
+            if (ec) {
+                fprintf(stderr,"[trellis] cannot create output directory: %s\n",ec.message().c_str());
+                return 1;
+            }
+#ifdef _WIN32
+            const fs::path staged=destination.string()+".retopo-staged-"+
+                                  std::to_string(GetCurrentProcessId());
+#else
+            const fs::path staged=destination.string()+".retopo-staged-"+std::to_string(getpid());
+#endif
+            fs::copy_file(quad_glb,staged,fs::copy_options::overwrite_existing,ec);
+            if (ec) {
+                fprintf(stderr,"[trellis] cannot stage retopo GLB: %s\n",ec.message().c_str());
+                fs::remove(staged);
+                return 1;
+            }
+#ifdef _WIN32
+            if (!MoveFileExW(staged.c_str(),destination.c_str(),
+                             MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+                ec=std::error_code(GetLastError(),std::system_category());
+#else
+            fs::rename(staged,destination,ec);
+#endif
+            if (ec) {
+                fprintf(stderr,"[trellis] cannot publish retopo GLB: %s\n",ec.message().c_str());
+                fs::remove(staged);
+                return 1;
+            }
+            printf("done in %.1fs -> %s (quad audit: %s)\n",now()-t0,
+                   outglb.c_str(),(retopo_run/"model.retopo-accepted.json").string().c_str());
+            return 0;
+#endif
+        }
+        trellis::weld_vertices(mesh.verts, mesh.faces, colors.empty() ? nullptr : &colors,
+                               1.0f / ((float)geom_res * 8.0f));
+        trellis::fill_small_holes(mesh.faces);
+        trellis::TriBvh bvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(),
+                                                     mesh.faces.data(), mesh.F());
+        int remesh_band = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
+        trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(),
+                                                          mesh.faces.data(), mesh.F(),
+                                                          bvh, geom_res, remesh_band);
+        if (rm.F() > 0) {
+            trellis::clean_mesh(rm.V(), rm.faces);
+            if (!std::getenv("TRELLIS_RETOPO_KEEP_COMPONENTS")) {
+                int ndrop = trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
+                printf("  remesh postproc: dropped %d floater comps -> V=%d F=%d\n", ndrop, rm.V(), rm.F());
+                fflush(stdout);
+            }
+        }
+        const std::vector<float>& sverts = rm.F() > 0 ? rm.verts : mesh.verts;
+        const std::vector<int32_t>& sfaces = rm.F() > 0 ? rm.faces : mesh.faces;
+        std::vector<float> dv, dp; std::vector<int32_t> df;
+        if (cfg.decim > 0) {
+            trellis::decimate_cluster(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3, {}, cfg.decim, dv, df, dp);
+        } else if (cfg.decim == 0) {
+            dv = sverts; df = sfaces;
+        } else {
+            const int qem_target = trellis::qem_face_target(cfg);
+            printf("  QEM simplify: F=%d -> target %d faces%s\n", (int)sfaces.size()/3, qem_target,
+                   cfg.faces > 0 ? "" : " (default)");
+            fflush(stdout);
+            trellis::decimate_qem(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3,
+                                  qem_target, dv, df);
+            if (!std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") &&
+                !std::getenv("TRELLIS_QEM_COLLISION_GUARD")) {
+                trellis::weld_vertices(dv, df, nullptr, 1.0f / ((float)geom_res * 8.0f));
+                trellis::fill_small_holes(df);
+            }
+            if (!std::getenv("TRELLIS_RETOPO_KEEP_COMPONENTS")) {
+                int ndrop2 = trellis::drop_small_components(dv, df, 0.03f);
+                if (ndrop2) { printf("  decimated postproc: dropped %d more comps -> F=%d\n", ndrop2, (int)df.size()/3); fflush(stdout); }
+            }
+        }
+        if (std::getenv("TRELLIS_RETOPO_SHAPE_REPAIR")) {
+            float minimum_angle = 1.0f;
+            if (const char* setting = std::getenv("TRELLIS_RETOPO_SHAPE_MIN_ANGLE")) {
+                char* end = nullptr;
+                minimum_angle = std::strtof(setting, &end);
+                if (end == setting || *end || !std::isfinite(minimum_angle) ||
+                    minimum_angle <= 0.0f || minimum_angle > 30.0f) {
+                    fprintf(stderr,"[trellis] invalid TRELLIS_RETOPO_SHAPE_MIN_ANGLE\n");
+                    return 1;
+                }
+            }
+            float maximum_move = 0.001f;
+            if (const char* setting = std::getenv("TRELLIS_RETOPO_SHAPE_MAX_MOVE")) {
+                char* end = nullptr;
+                maximum_move = std::strtof(setting, &end);
+                if (end == setting || *end || !std::isfinite(maximum_move) ||
+                    maximum_move <= 0.0f || maximum_move > 0.01f) {
+                    fprintf(stderr,"[trellis] invalid TRELLIS_RETOPO_SHAPE_MAX_MOVE\n");
+                    return 1;
+                }
+            }
+            auto flipped = trellis::flip_skinny_triangles(dv,df,minimum_angle);
+            auto smoothed = trellis::smooth_skinny_triangles(dv,df,minimum_angle,maximum_move);
+            printf("  shape repair: flips=%d moved=%d collision_rejections=%d max_displacement=%.9g\n",
+                   flipped.flips,smoothed.moved,
+                   flipped.collision_rejections+smoothed.collision_rejections,
+                   smoothed.maximum_displacement);
+        }
+        const int dV = (int)dv.size()/3, dF = (int)df.size()/3;
+        trellis::TriBvh nbvh;
+        trellis::NormalSource nsrc;
+        if (cfg.normal_map && rm.F() > 0) {
+            const double tn0 = now();
+            nbvh = trellis::TriBvh::build(rm.verts.data(), rm.V(), rm.faces.data(), rm.F());
+            nsrc = trellis::NormalSource{&nbvh, rm.verts.data(), rm.faces.data(), 32.0f / (float)geom_res};
+            printf("  normal map: BVH over the remeshed shell (F=%d) in %.1fs\n", rm.F(), now() - tn0);
+            fflush(stdout);
+        } else if (cfg.normal_map) {
+            printf("  normal map: skipped (remesh empty, no dense shell to bake from)\n");
+        }
+        const trellis::NormalSource* nsp = nsrc.ok() ? &nsrc : nullptr;
+        trellis::VoxelPbr vox{&pbr_coords, &pbr6, pbr_res, &bvh};
+        const std::vector<float> no_vp;
+        trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox, nsp)
+                                      : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp);
+        if (!boxuv && !bm.ok()) bm = trellis::uv_chart_project(dv, dV, df, dF, no_vp, T, &vox, nsp);
+        if (bm.ok()) {
+            if (pix) pixal3d_to_trellis_frame(bm.verts);
+            if (refine_norm) trellis::restore_mesh_transform(bm.verts, *refine_norm);
+            trellis::write_glb_textured(outglb.c_str(), bm.verts.data(), (int64_t)bm.verts.size()/3, bm.uv.data(),
+                                        bm.faces.data(), (int64_t)bm.faces.size()/3, bm.base.data(), bm.mr.data(), bm.T,
+                                        /*double_sided=*/rm.F() == 0, run_seed,
+                                        cfg.copyright.empty() ? nullptr : cfg.copyright.c_str(),
+                                        /*use_webp=*/cfg.webp != 0,
+                                        bm.nrm.empty() ? nullptr : bm.nrm.data(),
+                                        bm.tangents.empty() ? nullptr : bm.tangents.data());
+            std::string tex = outglb.substr(0, outglb.find_last_of('.')) + "_base.png";
+            stbi_write_png(tex.c_str(), bm.T, bm.T, 4, bm.base.data(), bm.T*4);
+            if (!bm.nrm.empty()) {
+                std::string ntex = outglb.substr(0, outglb.find_last_of('.')) + "_normal.png";
+                stbi_write_png(ntex.c_str(), bm.T, bm.T, 4, bm.nrm.data(), bm.T*4);
+            }
+            textured = true;
+            printf("      textured GLB (atlas %d, +%s%s)\n", bm.T, tex.c_str(), bm.nrm.empty() ? "" : ", +normal map");
+        } else printf("      uv_bake failed; falling back to vertex colors\n");
+    }
+    if (cfg.retopo && !textured) {
+        fprintf(stderr,"[trellis] textured POST unavailable for retopo\n");
+        return 1;
+    }
+    if (!allow_untextured_fallback) {
+        if (!textured) {
+            fprintf(stderr, "[trellis] UV bake failed for textured export\n");
+            return 1;
+        }
+        printf("done in %.1fs -> %s\n", now() - t0, outglb.c_str());
+        return 0;
+    }
+    if (pix) pixal3d_to_trellis_frame(mesh.verts);
+    if (refine_norm) trellis::restore_mesh_transform(mesh.verts, *refine_norm);
+    if (!textured)
+        trellis::write_glb(outglb.c_str(), mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(),
+                           colors.empty() ? nullptr : colors.data(), run_seed,
+                           cfg.copyright.empty() ? nullptr : cfg.copyright.c_str());
+    std::string ply = outglb.substr(0, outglb.find_last_of('.')) + ".ply";
+    trellis::write_ply(ply.c_str(), mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(), colors.empty() ? nullptr : colors.data());
+    printf("done in %.1fs -> %s (+ %s)\n", now() - t0, outglb.c_str(), ply.c_str());
+    return 0;
+}
+
+// Texture an arbitrary normalized Z-up mesh in [-0.5, 0.5]^3 using TRELLIS.2's
+// shape_enc + tex_flow + tex_dec pipeline, then hand off to export_textured_mesh.
+static int texture_arbitrary_mesh(trellis::Mesh mesh, int geom_res, const trellis::TrellisParams& cfg,
+                                  const std::vector<unsigned char>& cutout, int cut_sz,
+                                  const std::filesystem::path& retopo_driver,
+                                  const std::filesystem::path& retopo_run,
+                                  uint32_t run_seed, double t0) {
+    const std::string& M = cfg.models;
+    const int gpu = cfg.gpu;
+    const bool F32 = cfg.f32;
+    std::mt19937 rng(run_seed);
+    std::normal_distribution<float> randn(0.f, 1.f);
+    auto noise = [&](size_t n) { vector<float> v(n); for (auto& x : v) x = randn(rng); return v; };
+
+    {
+        int ndrop = trellis::drop_small_components(mesh.verts, mesh.faces, 0.005f);
+        if (ndrop) printf("      dropped %d tiny floater comps -> V=%d F=%d\n", ndrop, mesh.V(), mesh.F());
+        int nh = trellis::fill_holes(mesh.verts, mesh.faces, 3e-2f);
+        if (nh) printf("      filled %d small holes -> V=%d F=%d\n", nh, mesh.V(), mesh.F());
+    }
+
+    int tex_res = cfg.tex_res > 0 ? cfg.tex_res : (cfg.hr_res >= 1024 ? 1024 : 512);
+    if (tex_res != 512 && tex_res != 1024) tex_res = 512;
+
+    auto encode_and_decode_pbr = [&](int tres, trellis::ShapeLatent& out_enc, std::vector<float>& out_pbr) -> bool {
+        printf("[tex 1/4] voxelize mesh to flexible dual grid @res%d (V=%d F=%d)\n", tres, mesh.V(), mesh.F());
+        trellis::DualGrid dg = trellis::mesh_to_flexible_dual_grid(
+            mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(), tres, /*coords_only=*/false);
+        if (dg.coords.empty()) {
+            fprintf(stderr, "[trellis] mesh_to_flexible_dual_grid produced no voxels\n");
+            return false;
+        }
+        printf("      dual-grid surface voxels @res%d = %zu\n", tres, dg.coords.size());
+
+        printf("[tex 2/4] FlexiDualGrid shape_enc -> shape SLAT\n");
+        {
+            trellis::Model m = trellis::Model::load(M + "/shape_enc.gguf", gpu);
+            try { out_enc = trellis::shape_encode(m, dg); } catch (...) { m.free(); throw; }
+            m.free();
+        }
+        printf("      encoded SLAT tokens @res%d (grid %d) = %zu (fine=%zu)\n",
+               tres, tres / 16, out_enc.coords.size(), out_enc.fine_coords.size());
+
+        if (tres == 1024 && cfg.tex_res <= 0 && !cfg.retopo_dual_pbr && (int)out_enc.coords.size() > cfg.max_tokens) {
+            printf("      %zu tokens > max_tokens (%d); retrying texturing @res512\n", out_enc.coords.size(), cfg.max_tokens);
+            tres = 512;
+            tex_res = 512;
+            dg = trellis::mesh_to_flexible_dual_grid(
+                mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(), tres, /*coords_only=*/false);
+            trellis::Model m = trellis::Model::load(M + "/shape_enc.gguf", gpu);
+            try { out_enc = trellis::shape_encode(m, dg); } catch (...) { m.free(); throw; }
+            m.free();
+            printf("      encoded SLAT tokens @res512 = %zu (fine=%zu)\n", out_enc.coords.size(), out_enc.fine_coords.size());
+        }
+
+        printf("[tex 3/4] DINOv3@%d + texture SLAT flow + PBR decode\n", tres);
+        vector<float> cond;
+        {
+            vector<float> chw = trellis::normalize_cutout(cutout, cut_sz, tres);
+            trellis::Model dm = trellis::Model::load(M + "/dinov3.gguf", gpu);
+            try { cond = trellis::dinov3_encode(dm, chw, tres); } catch (...) { dm.free(); throw; }
+            dm.free();
+        }
+        const int Lc = (int)(cond.size() / 1024);
+        vector<float> neg(cond.size(), 0.0f);
+
+        const int tN = (int)out_enc.coords.size();
+        vector<float> slat_norm((size_t)32 * tN);
+        for (int n = 0; n < tN; ++n)
+            for (int c = 0; c < 32; ++c)
+                slat_norm[(size_t)c + 32 * n] = (out_enc.feats[(size_t)c + 32 * n] - SHAPE_MEAN[c]) / SHAPE_STD[c];
+
+        vector<float> texlat;
+        {
+            const std::string tflow = M + (tres == 1024 ? "/tex_flow_1024.gguf" : "/tex_flow_512.gguf");
+            trellis::Model m = trellis::Model::load(tflow, gpu);
+            trellis::DiTParams p; p.in_ch = 64; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
+            trellis::DitRunner* run = trellis::make_sparse_runner(m, p, out_enc.coords, Lc);
+            trellis::FlowFwd fwd = [&](const vector<float>& st, float ts, const trellis::FlowCond& c) {
+                vector<float> x64((size_t)64 * tN);
+                for (int n = 0; n < tN; ++n) {
+                    for (int k = 0; k < 32; ++k) x64[(size_t)k + 64 * n] = st[(size_t)k + 32 * n];
+                    for (int k = 0; k < 32; ++k) x64[(size_t)32 + k + 64 * n] = slat_norm[(size_t)k + 32 * n];
+                }
+                return run->forward(x64, ts, c);
+            };
+            trellis::SamplerParams sp; sp.steps = (cfg.steps > 0 ? cfg.steps : 12); sp.guidance_strength = 1.0f; sp.guidance_rescale = 0.0f; sp.gi0 = 0.6f; sp.gi1 = 0.9f; sp.rescale_t = 3.0f;
+            texlat = trellis::sample_flow(fwd, noise((size_t)32 * tN),
+                                          trellis::FlowCond(cond.data()), trellis::FlowCond(neg.data()), sp);
+            delete run; m.free();
+        }
+        for (int n = 0; n < tN; ++n)
+            for (int c = 0; c < 32; ++c)
+                texlat[(size_t)c + 32 * n] = texlat[(size_t)c + 32 * n] * TEX_STD[c] + TEX_MEAN[c];
+
+        const int Mv = (int)out_enc.fine_coords.size();
+        out_pbr.resize((size_t)Mv * 6);
+        {
+            trellis::Model decoder = trellis::Model::load(M + "/tex_dec.gguf", gpu);
+            vector<float> pbr = trellis::tex_decode(decoder, texlat, out_enc.coords, out_enc.subs);
+            decoder.free();
+            auto cl = [](float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); };
+            for (int i = 0; i < Mv; ++i)
+                for (int k = 0; k < 6; ++k)
+                    out_pbr[(size_t)i * 6 + k] = cl(pbr[(size_t)k + 6 * i] * 0.5f + 0.5f);
+        }
+        std::vector<std::vector<uint8_t>>().swap(out_enc.subs);
+        printf("      PBR voxels=%d @res%d\n", Mv, tres);
+        return true;
+    };
+
+    const auto texture_rng = rng;
+    trellis::ShapeLatent enc;
+    vector<float> pbr6;
+    if (!encode_and_decode_pbr(tex_res, enc, pbr6)) return 1;
+
+    const std::string retopo_dual_post = (retopo_run / "dual-high.post").string();
+    const char* dual_pbr_path = cfg.retopo_dual_pbr ? retopo_dual_post.c_str() : std::getenv("TRELLIS_DUMP_DUAL_PBR_POST");
+    trellis::ShapeLatent enc_dual;
+    vector<float> dual_pbr6;
+    if (dual_pbr_path && *dual_pbr_path) {
+        if (tex_res != 512) {
+            fprintf(stderr, "[trellis] dual PBR requires --tex-res 512 for primary PBR (got %d)\n", tex_res);
+            return 1;
+        }
+        rng = texture_rng;
+        printf("[tex dual] decoding secondary 1024 PBR volume on the same geometry\n");
+        if (!encode_and_decode_pbr(1024, enc_dual, dual_pbr6)) return 1;
+    }
+
+    printf("[tex 4/4] postprocess + %s -> %s\n",
+           cfg.retopo ? "gated quad retopology + exact-UV atlas" : "watertight remesh + UV PBR bake",
+           cfg.output.c_str());
+    vector<float> no_colors;
+    return export_textured_mesh(mesh, geom_res, enc.fine_coords, pbr6, tex_res,
+                                dual_pbr6.empty() ? nullptr : &enc_dual.fine_coords,
+                                dual_pbr6.empty() ? nullptr : &dual_pbr6,
+                                1024, dual_pbr_path, no_colors, cfg,
+                                /*pix=*/false, /*refine_norm=*/nullptr,
+                                retopo_driver, retopo_run, run_seed, t0,
+                                /*allow_untextured_fallback=*/false);
+}
+
+// Run Direct3D-V3 sparse voxel geometry pipeline (+ optional TRELLIS.2 PBR texturing).
+static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
+                                 const std::string& requested_backend,
+                                 const std::filesystem::path& retopo_driver,
+                                 const std::filesystem::path& retopo_run,
+                                 uint32_t run_seed, double t0) {
+    const std::string& M = cfg.models;
+    const int gpu = cfg.gpu;
+    const bool F32 = cfg.f32;
+    const bool bg_on_cpu = backend_is_htp(requested_backend);
+    const int target_res = cfg.cascade ? cfg.hr_res : 512;
+
+    printf("[d3d 1/4] preprocess reference image(s)\n");
+    int rgb_sz = 0;
+    auto rgb_cutout = make_cutout(cfg.image, M, gpu, cfg.birefnet, bg_on_cpu, rgb_sz);
+    if (rgb_cutout.empty()) return 1;
+
+    int geom_sz = rgb_sz;
+    std::vector<unsigned char> geom_cutout;
+    if (!cfg.geom_image.empty()) {
+        printf("      using --geom-image %s for Direct3D-V3 geometry\n", cfg.geom_image.c_str());
+        geom_cutout = make_cutout(cfg.geom_image, M, gpu, cfg.birefnet, bg_on_cpu, geom_sz);
+        if (geom_cutout.empty()) return 1;
+    } else {
+        geom_cutout = rgb_cutout;
+    }
+
+    // Stage 1: Obtain aligned coarse mesh in Direct3D-V3 Y-up space (+X right, +Y up, +Z front).
+    trellis::Mesh cur_mesh;
+    if (!cfg.coarse_mesh.empty()) {
+        printf("[d3d 2/4] load coarse mesh %s\n", cfg.coarse_mesh.c_str());
+        std::string err;
+        if (!trellis::load_mesh(cfg.coarse_mesh, cur_mesh, err)) {
+            fprintf(stderr, "[d3d] %s\n", err.c_str());
+            return 1;
+        }
+        printf("      coarse mesh V=%d F=%d\n", cur_mesh.V(), cur_mesh.F());
+    } else {
+        printf("[d3d 2/4] generate Stage-1 coarse mesh via TRELLIS.2 res-512\n");
+        std::mt19937 rng(run_seed);
+        std::normal_distribution<float> randn(0.f, 1.f);
+        auto noise = [&](size_t n) { vector<float> v(n); for (auto& x : v) x = randn(rng); return v; };
+
+        vector<float> chw = trellis::normalize_cutout(rgb_cutout, rgb_sz, 512);
+        vector<float> cond;
+        {
+            trellis::Model dm = trellis::Model::load(M + "/dinov3.gguf", gpu);
+            try { cond = trellis::dinov3_encode(dm, chw, 512); } catch (...) { dm.free(); throw; }
+            dm.free();
+        }
+        const int Lc = (int)(cond.size() / 1024);
+        vector<float> neg(cond.size(), 0.0f);
+
+        vector<std::array<int, 3>> coords;
+        {
+            trellis::Model m = trellis::Model::load(M + "/ss_flow.gguf", gpu);
+            trellis::DiTParams p; p.in_ch = 8; p.out_ch = 8; p.d_cond = 1024; p.cast_f32 = F32;
+            trellis::DitRunner* run = trellis::make_dense_runner(m, p, 16, Lc);
+            trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c) { return run->forward(x, ts, c); };
+            trellis::SamplerParams sp; sp.steps = (cfg.steps > 0 ? cfg.steps : 12); sp.guidance_strength = cfg.gss; sp.guidance_rescale = 0.7f; sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 5.0f;
+            vector<float> z = trellis::sample_flow(fwd, noise(8 * 4096),
+                                                   trellis::FlowCond(cond.data()), trellis::FlowCond(neg.data()), sp);
+            delete run; m.free();
+            vector<float> zdec(8 * 4096);
+            for (int c = 0; c < 8; ++c) for (int sp2 = 0; sp2 < 4096; ++sp2) zdec[(size_t)c * 4096 + sp2] = z[c + 8 * sp2];
+            const std::string saved_backend = trellis::g_backend;
+            const bool ss_dec_on_cpu = backend_is_htp(requested_backend);
+            if (ss_dec_on_cpu) trellis::g_backend = "CPU";
+            trellis::Model d = trellis::Model::load(M + "/ss_dec.gguf", ss_dec_on_cpu ? -1 : gpu);
+            trellis::g_backend = saved_backend;
+            vector<float> logits = trellis::ss_decode(d, zdec); d.free();
+            coords = trellis::ss_coords(logits, 64, 32);
+        }
+        if (coords.empty()) { fprintf(stderr, "[d3d] Stage-1 SS produced no voxels\n"); return 1; }
+
+        vector<float> slat_dn;
+        {
+            const int n = (int)coords.size();
+            trellis::Model m = trellis::Model::load(M + "/shape_flow_512.gguf", gpu);
+            trellis::DiTParams p; p.in_ch = 32; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
+            trellis::DitRunner* run = trellis::make_sparse_runner(m, p, coords, Lc);
+            trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c) { return run->forward(x, ts, c); };
+            trellis::SamplerParams sp; sp.steps = (cfg.steps > 0 ? cfg.steps : 12); sp.guidance_strength = cfg.gsh; sp.guidance_rescale = 0.5f; sp.gi0 = 0.6f; sp.gi1 = 1.0f; sp.rescale_t = 3.0f;
+            vector<float> sn = trellis::sample_flow(fwd, noise((size_t)32 * n),
+                                                    trellis::FlowCond(cond.data()), trellis::FlowCond(neg.data()), sp);
+            delete run; m.free();
+            slat_dn.resize(sn.size());
+            for (int i = 0; i < n; ++i)
+                for (int c = 0; c < 32; ++c)
+                    slat_dn[(size_t)c + 32 * i] = sn[(size_t)c + 32 * i] * SHAPE_STD[c] + SHAPE_MEAN[c];
+        }
+        {
+            trellis::Model m = trellis::Model::load(M + "/shape_dec.gguf", gpu);
+            trellis::ShapeOut so = trellis::shape_decode(m, slat_dn, coords, 512);
+            m.free();
+            cur_mesh = trellis::dual_grid_to_mesh(so);
+        }
+        // Remesh the raw TRELLIS.2 Stage-1 dual-grid decode into a clean exterior shell so
+        // Direct3D-V3 does not waste patches on internal walls or cavities.
+        {
+            trellis::fill_holes(cur_mesh.verts, cur_mesh.faces, 3e-2f);
+            trellis::weld_vertices(cur_mesh.verts, cur_mesh.faces, nullptr, 1.0f / (512.0f * 8.0f));
+            trellis::fill_small_holes(cur_mesh.faces);
+            trellis::TriBvh sbvh = trellis::TriBvh::build(cur_mesh.verts.data(), cur_mesh.V(),
+                                                          cur_mesh.faces.data(), cur_mesh.F());
+            trellis::Mesh srm = trellis::remesh_narrow_band_dc(cur_mesh.verts.data(), cur_mesh.V(),
+                                                               cur_mesh.faces.data(), cur_mesh.F(),
+                                                               sbvh, 512, 1);
+            if (srm.F() > 0) {
+                trellis::clean_mesh(srm.V(), srm.faces);
+                trellis::drop_small_components(srm.verts, srm.faces, 0.02f);
+                cur_mesh = std::move(srm);
+            }
+        }
+        // Convert TRELLIS.2 Z-up (x, y, z) -> Direct3D-V3 Y-up (x, z, -y).
+        for (int i = 0; i < cur_mesh.V(); ++i) {
+            float oy = cur_mesh.verts[3 * i + 1], oz = cur_mesh.verts[3 * i + 2];
+            cur_mesh.verts[3 * i + 1] = oz;
+            cur_mesh.verts[3 * i + 2] = -oy;
+        }
+        printf("      Stage-1 coarse mesh V=%d F=%d\n", cur_mesh.V(), cur_mesh.F());
+    }
+
+    // Stage 2: Direct3D-V3 cascade (512 [-> 1024 [-> 1536]]).
+    const int all_stages[3] = { 512, 1024, 1536 };
+    printf("[d3d 3/4] Direct3D-V3 latent-free voxel cascade up to %d^3\n", target_res);
+    for (int st : all_stages) {
+        if (st > target_res) break;
+        const std::string ckpt = M + "/d3dv3_" + std::to_string(st) + ".gguf";
+        trellis::Model m = trellis::Model::load(ckpt, gpu);
+        trellis::D3DParams p = trellis::parse_d3d_config(m);
+        p.cast_f32 = F32;
+        if (cfg.d3d_steps > 0) p.steps = cfg.d3d_steps;
+        if (cfg.d3d_cfg >= 0.0f) p.guidance_scale = cfg.d3d_cfg;
+
+        auto patch_coords = trellis::d3d_mesh_patches(cur_mesh, p.resolution, p.patch_size, cfg.d3d_max_tokens);
+        printf("      stage %d^3: depth=%d C_dec=%d patches=%zu (max_tokens=%d) image=%d\n",
+               p.resolution, p.depth, p.decoder_hidden_size, patch_coords.size(), cfg.d3d_max_tokens, p.image_size);
+
+        vector<float> cond;
+        {
+            vector<float> chw = trellis::normalize_cutout_direct3d(geom_cutout, geom_sz, p.image_size);
+            trellis::Model dm = trellis::Model::load(M + "/dinov3_vithplus.gguf", gpu);
+            try { cond = trellis::dinov3_vithplus_encode(dm, chw, p.image_size); } catch (...) { dm.free(); throw; }
+            dm.free();
+        }
+        const int Lc = (int)(cond.size() / p.context_dim);
+        vector<float> uncond(cond.size(), 0.0f);
+
+        trellis::D3DRunner runner(m, p, patch_coords, Lc);
+        vector<float> sdf = trellis::d3d_sample_x0(runner, p, cond.data(), uncond.data(), run_seed);
+        m.free();
+
+        cur_mesh = trellis::d3d_sparse_mc(sdf, patch_coords, p.resolution, p.patch_size, p.mc_threshold);
+        printf("      stage %d^3 mesh: V=%d F=%d\n", p.resolution, cur_mesh.V(), cur_mesh.F());
+    }
+
+    // Convert Direct3D-V3 Y-up -> TRELLIS Z-up canonical cube [-0.5, 0.5]^3.
+    trellis::MeshNorm d3d_norm;
+    if (!trellis::normalize_mesh_trellis(cur_mesh, d3d_norm)) {
+        fprintf(stderr, "[d3d] Direct3D-V3 produced a degenerate mesh\n");
+        return 1;
+    }
+
+    if (cfg.texture) {
+        printf("[d3d 4/4] texturing Direct3D-V3 mesh via TRELLIS.2 PBR pipeline\n");
+        return texture_arbitrary_mesh(std::move(cur_mesh), target_res, cfg, rgb_cutout, rgb_sz,
+                                      retopo_driver, retopo_run, run_seed, t0);
+    }
+
+    int ndrop = trellis::drop_small_components(cur_mesh.verts, cur_mesh.faces, 0.005f);
+    if (ndrop) printf("      dropped %d tiny floater comps -> V=%d F=%d\n", ndrop, cur_mesh.V(), cur_mesh.F());
+    printf("[d3d 4/4] write clay mesh %s\n", cfg.output.c_str());
+    trellis::write_glb(cfg.output.c_str(), cur_mesh.verts.data(), cur_mesh.V(),
+                       cur_mesh.faces.data(), cur_mesh.F(), nullptr, run_seed,
+                       cfg.copyright.empty() ? nullptr : cfg.copyright.c_str());
+    printf("done in %.1fs -> %s (V=%d F=%d)\n", now() - t0, cfg.output.c_str(), cur_mesh.V(), cur_mesh.F());
+    return 0;
+}
 
 // The `resolution` a flow GGUF embeds in trellis.config_json, read from the metadata only (no
 // weight upload). Only the reference-compatible multi-view presets (ref-z / ref-x) need it:
@@ -330,6 +1057,33 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     std::mt19937 rng(run_seed); std::normal_distribution<float> randn(0.f, 1.f);
     auto noise = [&](size_t n){ vector<float> v(n); for (auto& x : v) x = randn(rng); return v; };
     double t0 = now();
+
+    // Standalone arbitrary-mesh texturing mode (--texture-mesh).
+    if (!cfg.texture_mesh.empty()) {
+        trellis::Mesh mesh;
+        std::string err;
+        if (!trellis::load_mesh(cfg.texture_mesh, mesh, err)) {
+            fprintf(stderr, "[trellis] %s\n", err.c_str());
+            return 1;
+        }
+        trellis::MeshNorm tnorm;
+        if (!trellis::normalize_mesh_trellis(mesh, tnorm)) {
+            fprintf(stderr, "[trellis] --texture-mesh: degenerate mesh: %s\n", cfg.texture_mesh.c_str());
+            return 1;
+        }
+        int cut_sz = 0;
+        const bool bg_on_cpu = backend_is_htp(requested_backend);
+        auto cutout = make_cutout(views[0].image, M, gpu, cfg.birefnet, bg_on_cpu, cut_sz);
+        if (cutout.empty()) return 1;
+        const int geom_res = cfg.cascade ? cfg.hr_res : (cfg.tex_res > 0 ? cfg.tex_res : 512);
+        return texture_arbitrary_mesh(std::move(mesh), geom_res, cfg, cutout, cut_sz,
+                                      retopo_driver, retopo_run, run_seed, t0);
+    }
+
+    // Direct3D-V3 geometry refiner mode (--model direct3d / --direct3d).
+    if (cfg.family == trellis::ModelFamily::Direct3D || cfg.direct3d) {
+        return run_direct3d_pipeline(cfg, requested_backend, retopo_driver, retopo_run, run_seed, t0);
+    }
 
     // --refine-mesh: load and normalise the mesh up front so a bad file fails before any model
     // is loaded (docs/spec/31-mesh-refine.md).
@@ -931,370 +1685,11 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         }
     }
 
-    if (!cfg.dump_post.empty()) {
-        // Machine-readable output for external post-processing pipelines
-        // (simplification budgets / UV / baking done by the caller, e.g.
-        // QtMeshEditor): the CLEANED geometry mesh + the sparse PBR volume it
-        // would be baked from, then exit before decimate/UV/bake/GLB.
-        //
-        // The reference cleanup chain runs first (same as the GLB path):
-        // weld -> fill_small_holes -> narrow-band DC remesh -> clean ->
-        // drop floaters. The raw dual-grid decode is non-manifold at
-        // sub-voxel scale with inconsistently-wound patches — downstream
-        // consumers hit unwrap/simplify/culling pathologies on it — while
-        // the remeshed shell is watertight with consistent winding. Falls
-        // back to the raw decoded mesh if the remesh produces nothing.
-        //
-        // Binary layout matches the TRELLIS_DUMP_POST debug env:
-        // i32 V,F,Mv,res; f32 verts[V*3]; i32 faces[F*3]; i32 coords[Mv*3];
-        // f32 pbr6[Mv*6] (base_color.rgb, metallic, roughness, alpha in [0,1]).
-        trellis::weld_vertices(mesh.verts, mesh.faces, nullptr,
-                               1.0f / ((float)so.res * 8.0f));
-        trellis::fill_small_holes(mesh.faces);
-        trellis::TriBvh dbvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(),
-                                                      mesh.faces.data(), mesh.F());
-        const int dband = cfg.band > 0 ? cfg.band : std::max(1, so.res / 512);
-        trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(),
-                                                          mesh.faces.data(), mesh.F(),
-                                                          dbvh, so.res, dband);
-        if (rm.F() > 0) {
-            trellis::clean_mesh(rm.V(), rm.faces);
-            trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
-        }
-        const std::vector<float>&   dverts = rm.F() > 0 ? rm.verts : mesh.verts;
-        const std::vector<int32_t>& dfaces = rm.F() > 0 ? rm.faces : mesh.faces;
-        FILE* dfp = fopen(cfg.dump_post.c_str(), "wb");
-        if (!dfp) { fprintf(stderr, "cannot write %s\n", cfg.dump_post.c_str()); return 1; }
-        const int dV = (int)dverts.size() / 3, dFc = (int)dfaces.size() / 3;
-        const int Mv = pbr6.empty() ? 0 : (int)pbr_coords->size(), res = pbr_res;
-        fwrite(&dV,4,1,dfp); fwrite(&dFc,4,1,dfp); fwrite(&Mv,4,1,dfp); fwrite(&res,4,1,dfp);
-        fwrite(dverts.data(),4,(size_t)dV*3,dfp);
-        fwrite(dfaces.data(),4,(size_t)dFc*3,dfp);
-        if (Mv) {
-            for (auto& c : *pbr_coords) { int xyz[3] = {c[0],c[1],c[2]}; fwrite(xyz,4,3,dfp); }
-            fwrite(pbr6.data(),4,(size_t)Mv*6,dfp);
-        }
-        fclose(dfp);
-        printf("[7/7] cleaned dump -> %s (V=%d F=%d%s, PBR=%d @res%d)\n",
-               cfg.dump_post.c_str(), dV, dFc,
-               rm.F() > 0 ? " remeshed" : " raw (remesh empty)", Mv, res);
-        printf("done in %.1fs -> %s\n", now() - t0, cfg.dump_post.c_str());
-        return 0;
-    }
-
-    printf("[7/7] write %s\n", outglb.c_str());
-    bool textured = false;
-    if (!pbr6.empty()) {   // UV-baked textured GLB (PBR material)
-        // UV method: xatlas unwrap by default — unique chart space per face, no projection
-        // overlap. --box-uv selects the voxel-native 6-way box projection: O(F) and seconds vs
-        // xatlas's ~superlinear chart-compute (grid 384 -> 382K faces took >9min pre-decimation),
-        // occlusion-aware bucket assignment + depth-tested raster keep its bleed low.
-        const bool boxuv = !cfg.xatlas;
-        const int T = cfg.tex >= 0 ? cfg.tex : (cascade ? 2048 : 1024);
-        auto dump_post = [&](const char* path) {
-            FILE* dfp = fopen(path,"wb");
-            if (!dfp) return false;
-            const int dV=mesh.V(), dFc=mesh.F(), Mv=(int)pbr_coords->size(), res=pbr_res;
-            bool ok=fwrite(&dV,4,1,dfp)==1 && fwrite(&dFc,4,1,dfp)==1 &&
-                    fwrite(&Mv,4,1,dfp)==1 && fwrite(&res,4,1,dfp)==1 &&
-                    fwrite(mesh.verts.data(),4,(size_t)dV*3,dfp)==(size_t)dV*3 &&
-                    fwrite(mesh.faces.data(),4,(size_t)dFc*3,dfp)==(size_t)dFc*3;
-            for (const auto& c : *pbr_coords) {
-                int xyz[3]={c[0],c[1],c[2]};
-                ok=fwrite(xyz,4,3,dfp)==3 && ok;
-            }
-            ok=fwrite(pbr6.data(),4,(size_t)Mv*6,dfp)==(size_t)Mv*6 && ok;
-            ok=fclose(dfp)==0 && ok;
-            return ok;
-        };
-        if (const char* dp=std::getenv("TRELLIS_DUMP_POST")) {
-            if (!dump_post(dp)) {
-                fprintf(stderr,"[trellis] failed writing POST dump %s\n",dp);
-                return 1;
-            }
-            printf("      [dump] post-stage inputs -> %s\n",dp);
-        }
-        fs::path retopo_post;
-        if (cfg.retopo) {
-#if defined(__linux__) || defined(_WIN32)
-            retopo_post=retopo_run/"source.post";
-            if (!dump_post(retopo_post.string().c_str())) {
-                fprintf(stderr,"[trellis] failed writing retopo POST %s\n",retopo_post.string().c_str());
-                return 1;
-            }
-            printf("      [retopo] POST and intermediates -> %s\n",retopo_run.string().c_str());
-#endif
-        }
-        if (dual_pbr_path) {
-            FILE* dfp = fopen(dual_pbr_path, "wb");
-            if (!dfp) {
-                fprintf(stderr, "[trellis] cannot open dual PBR dump %s\n", dual_pbr_path);
-                return 1;
-            }
-            int dV = mesh.V(), dFc = mesh.F(), Mv = (int)so.coords.size(), res = so.res;
-            bool ok = fwrite(&dV,4,1,dfp)==1 && fwrite(&dFc,4,1,dfp)==1 &&
-                      fwrite(&Mv,4,1,dfp)==1 && fwrite(&res,4,1,dfp)==1 &&
-                      fwrite(mesh.verts.data(),4,(size_t)dV*3,dfp)==(size_t)dV*3 &&
-                      fwrite(mesh.faces.data(),4,(size_t)dFc*3,dfp)==(size_t)dFc*3;
-            for (const auto& c : so.coords) {
-                int xyz[3] = {c[0],c[1],c[2]};
-                ok = fwrite(xyz,4,3,dfp)==3 && ok;
-            }
-            ok = fwrite(dual_pbr6.data(),4,dual_pbr6.size(),dfp)==dual_pbr6.size() && ok;
-            ok = fclose(dfp)==0 && ok;
-            if (!ok) {
-                fprintf(stderr, "[trellis] failed writing dual PBR dump %s\n", dual_pbr_path);
-                return 1;
-            }
-            printf("      [dump] secondary PBR on the same geometry -> %s\n", dual_pbr_path);
-        }
-        if (std::getenv("TRELLIS_STOP_AFTER_POST_DUMP")) return 0;
-        if (cfg.retopo) {
-#if defined(__linux__) || defined(_WIN32)
-            const fs::path quad_glb=retopo_run/"model.glb";
-            std::vector<std::string> args={retopo_driver.string(),"--from-post",retopo_post.string(),
-                quad_glb.string(),std::to_string(cfg.retopo_grid),
-                std::to_string(cfg.retopo_first_faces),std::to_string(cfg.retopo_final_faces),
-                std::to_string(cfg.retopo_atlas)};
-            if (cfg.retopo_no_weld_fill) args.emplace_back("--no-weld-fill");
-#ifdef _WIN32
-            std::vector<std::pair<std::wstring,std::wstring>> child_env={
-                {L"TEMP",retopo_run.wstring()},{L"TMP",retopo_run.wstring()},
-                {L"TRELLIS_RETOPO_SEED",std::to_wstring(run_seed)},
-                {L"TRELLIS_RETOPO_COPYRIGHT",trellis::retopo_process::wide(cfg.copyright)},
-                {L"TRELLIS_RETOPO_PBR_POST",L""}};
-            if (cfg.retopo_dual_pbr)
-                child_env.emplace_back(L"TRELLIS_RETOPO_PBR_POST",
-                    trellis::retopo_process::wide(retopo_dual_post));
-            int status=1;
-            try {
-                status=trellis::retopo_process::run(retopo_driver,
-                    {args.begin()+1,args.end()},child_env);
-            } catch (const std::exception& error) {
-                fprintf(stderr,"[trellis] cannot launch retopo driver: %s\n",error.what());
-                return 1;
-            }
-            const bool stage_ok=status==0;
-#else
-            std::vector<char*> raw;
-            for (auto& arg:args) raw.push_back(arg.data());
-            raw.push_back(nullptr);
-            extern char **environ;
-            std::vector<std::string> child_env;
-            for (char** entry=environ;*entry;++entry) {
-                const std::string value(*entry);
-                if (value.rfind("TMPDIR=",0)!=0 &&
-                    value.rfind("TRELLIS_RETOPO_SEED=",0)!=0 &&
-                    value.rfind("TRELLIS_RETOPO_COPYRIGHT=",0)!=0 &&
-                    value.rfind("TRELLIS_RETOPO_PBR_POST=",0)!=0)
-                    child_env.push_back(value);
-            }
-            child_env.push_back("TMPDIR="+retopo_run.string());
-            child_env.push_back("TRELLIS_RETOPO_SEED="+std::to_string(run_seed));
-            child_env.push_back("TRELLIS_RETOPO_COPYRIGHT="+cfg.copyright);
-            if (cfg.retopo_dual_pbr) child_env.push_back("TRELLIS_RETOPO_PBR_POST="+retopo_dual_post);
-            std::vector<char*> env_raw;
-            for (auto& value:child_env) env_raw.push_back(value.data());
-            env_raw.push_back(nullptr);
-            pid_t child=0;
-            const int launch=posix_spawn(&child,retopo_driver.c_str(),nullptr,nullptr,
-                                         raw.data(),env_raw.data());
-            if (launch!=0) {
-                fprintf(stderr,"[trellis] cannot launch retopo driver: %d\n",launch);
-                return 1;
-            }
-            int status=0;
-            const bool stage_ok=waitpid(child,&status,0)>=0 && WIFEXITED(status) &&
-                                WEXITSTATUS(status)==0;
-#endif
-            if (!stage_ok ||
-                !fs::is_regular_file(quad_glb) ||
-                !fs::is_regular_file(retopo_run/"model.retopo-accepted.json")) {
-                fprintf(stderr,"[trellis] retopo failed; diagnostics in %s\n",retopo_run.string().c_str());
-                return 1;
-            }
-            std::error_code ec;
-            fs::path destination=fs::absolute(outglb);
-            fs::create_directories(destination.parent_path(),ec);
-            if (ec) {
-                fprintf(stderr,"[trellis] cannot create output directory: %s\n",ec.message().c_str());
-                return 1;
-            }
-#ifdef _WIN32
-            const fs::path staged=destination.string()+".retopo-staged-"+
-                                  std::to_string(GetCurrentProcessId());
-#else
-            const fs::path staged=destination.string()+".retopo-staged-"+std::to_string(getpid());
-#endif
-            fs::copy_file(quad_glb,staged,fs::copy_options::overwrite_existing,ec);
-            if (ec) {
-                fprintf(stderr,"[trellis] cannot stage retopo GLB: %s\n",ec.message().c_str());
-                fs::remove(staged);
-                return 1;
-            }
-#ifdef _WIN32
-            if (!MoveFileExW(staged.c_str(),destination.c_str(),
-                             MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-                ec=std::error_code(GetLastError(),std::system_category());
-#else
-            fs::rename(staged,destination,ec);
-#endif
-            if (ec) {
-                fprintf(stderr,"[trellis] cannot publish retopo GLB: %s\n",ec.message().c_str());
-                fs::remove(staged);
-                return 1;
-            }
-            printf("done in %.1fs -> %s (quad audit: %s)\n",now()-t0,
-                   outglb.c_str(),(retopo_run/"model.retopo-accepted.json").string().c_str());
-            return 0;
-#endif
-        }
-        trellis::weld_vertices(mesh.verts, mesh.faces, colors.empty() ? nullptr : &colors,
-                               1.0f / ((float)so.res * 8.0f));
-        trellis::fill_small_holes(mesh.faces);
-        // Reference production pipeline: rebuild the noisy dual-grid mesh as
-        // the narrow-band offset shell (watertight manifold), then quadric
-        // simplify to the face target. The BVH over the original hole-filled
-        // mesh serves both the remesh UDF and the bake's texel snap.
-        trellis::TriBvh bvh = trellis::TriBvh::build(mesh.verts.data(), mesh.V(),
-                                                     mesh.faces.data(), mesh.F());
-        // The narrow-band remesh offset is eps = band*scale/res, i.e. it shrinks with
-        // resolution. At res-512 (band=1) that offset absorbs the decoder's sub-voxel
-        // "outer-skin" noise; at res-1024 the SAME band=1 halves the world-space offset,
-        // so the noise survives as the issue-#22 speckle. Default band (cfg.band==0)
-        // scales with resolution to keep the offset resolution-independent (512->1,
-        // 1024->2, 1536->3); an explicit --band / per-request band forces that value.
-        int remesh_band = cfg.band > 0 ? cfg.band : std::max(1, so.res / 512);
-        trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(),
-                                                          mesh.faces.data(), mesh.F(),
-                                                          bvh, so.res, remesh_band);
-        // Clean the narrow-band DC output (drop degenerate faces, unify winding), then drop
-        // decode floaters (the reference is a single watertight component; ours shattered into
-        // 50+ pieces). The faithful QEM simplifier below handles surface smoothing via its
-        // quadric + skinny-triangle cost, so no Taubin pre-pass is needed (and none is applied,
-        // which keeps the mesh aligned to the voxel PBR volume for correct texture sampling).
-        if (rm.F() > 0) {
-            trellis::clean_mesh(rm.V(), rm.faces);
-            if (!std::getenv("TRELLIS_RETOPO_KEEP_COMPONENTS")) {
-                int ndrop = trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
-                printf("  remesh postproc: dropped %d floater comps -> V=%d F=%d\n", ndrop, rm.V(), rm.F());
-                fflush(stdout);
-            }
-        }
-        const std::vector<float>& sverts = rm.F() > 0 ? rm.verts : mesh.verts;
-        const std::vector<int32_t>& sfaces = rm.F() > 0 ? rm.faces : mesh.faces;
-        std::vector<float> dv, dp; std::vector<int32_t> df;
-        if (cfg.decim > 0) {
-            trellis::decimate_cluster(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3, {}, cfg.decim, dv, df, dp);
-        } else if (cfg.decim == 0) {
-            dv = sverts; df = sfaces;
-        } else {
-            // Face budget: --faces / server "faces", else the per-cascade default (issue #43).
-            const int qem_target = trellis::qem_face_target(cfg);
-            printf("  QEM simplify: F=%d -> target %d faces%s\n", (int)sfaces.size()/3, qem_target,
-                   cfg.faces > 0 ? "" : " (default)");
-            fflush(stdout);
-            trellis::decimate_qem(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3,
-                                  qem_target, dv, df);
-            if (!std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") &&
-                !std::getenv("TRELLIS_QEM_COLLISION_GUARD")) {
-                trellis::weld_vertices(dv, df, nullptr, 1.0f / ((float)so.res * 8.0f));
-                trellis::fill_small_holes(df);
-            }
-            // Second component pass on the decimated mesh: a hallucinated ground plane
-            // survives the dense-mesh drop (it decimates to a large flat slab) but is a
-            // small fraction here and disconnected from the body. Ref is a single component.
-            if (!std::getenv("TRELLIS_RETOPO_KEEP_COMPONENTS")) {
-                int ndrop2 = trellis::drop_small_components(dv, df, 0.03f);
-                if (ndrop2) { printf("  decimated postproc: dropped %d more comps -> F=%d\n", ndrop2, (int)df.size()/3); fflush(stdout); }
-            }
-        }
-        if (std::getenv("TRELLIS_RETOPO_SHAPE_REPAIR")) {
-            float minimum_angle = 1.0f;
-            if (const char* setting = std::getenv("TRELLIS_RETOPO_SHAPE_MIN_ANGLE")) {
-                char* end = nullptr;
-                minimum_angle = std::strtof(setting, &end);
-                if (end == setting || *end || !std::isfinite(minimum_angle) ||
-                    minimum_angle <= 0.0f || minimum_angle > 30.0f) {
-                    fprintf(stderr,"[trellis] invalid TRELLIS_RETOPO_SHAPE_MIN_ANGLE\n");
-                    return 1;
-                }
-            }
-            float maximum_move = 0.001f;
-            if (const char* setting = std::getenv("TRELLIS_RETOPO_SHAPE_MAX_MOVE")) {
-                char* end = nullptr;
-                maximum_move = std::strtof(setting, &end);
-                if (end == setting || *end || !std::isfinite(maximum_move) ||
-                    maximum_move <= 0.0f || maximum_move > 0.01f) {
-                    fprintf(stderr,"[trellis] invalid TRELLIS_RETOPO_SHAPE_MAX_MOVE\n");
-                    return 1;
-                }
-            }
-            auto flipped = trellis::flip_skinny_triangles(dv,df,minimum_angle);
-            auto smoothed = trellis::smooth_skinny_triangles(dv,df,minimum_angle,maximum_move);
-            printf("  shape repair: flips=%d moved=%d collision_rejections=%d max_displacement=%.9g\n",
-                   flipped.flips,smoothed.moved,
-                   flipped.collision_rejections+smoothed.collision_rejections,
-                   smoothed.maximum_displacement);
-        }
-        const int dV = (int)dv.size()/3, dF = (int)df.size()/3;
-        // --normal-map: a second BVH over the remeshed shell (not the decoded `mesh`, whose
-        // sub-voxel outer-skin noise the band offset exists to absorb, issue #22) gives the
-        // bake a dense normal per texel; the decimated mesh keeps the shell's surface detail
-        // at any face budget. Search radius 32 voxels: texels farther from the shell than
-        // that (QEM error) fall back to the flat normal and are counted in the log.
-        trellis::TriBvh nbvh;
-        trellis::NormalSource nsrc;
-        if (cfg.normal_map && rm.F() > 0) {
-            const double tn0 = now();
-            nbvh = trellis::TriBvh::build(rm.verts.data(), rm.V(), rm.faces.data(), rm.F());
-            nsrc = trellis::NormalSource{&nbvh, rm.verts.data(), rm.faces.data(), 32.0f / (float)so.res};
-            printf("  normal map: BVH over the remeshed shell (F=%d) in %.1fs\n", rm.F(), now() - tn0);
-            fflush(stdout);
-        } else if (cfg.normal_map) {
-            printf("  normal map: skipped (remesh empty, no dense shell to bake from)\n");
-        }
-        const trellis::NormalSource* nsp = nsrc.ok() ? &nsrc : nullptr;
-        // Texels are shaded straight from the per-voxel PBR volume (trilinear sampling, the
-        // reference bake behavior) rather than from decimation-averaged vertex colors, so
-        // full material detail survives simplification.
-        trellis::VoxelPbr vox{pbr_coords, &pbr6, pbr_res, &bvh};
-        const std::vector<float> no_vp;
-        trellis::BakedMesh bm = boxuv ? trellis::uv_box_project(dv, dV, df, dF, no_vp, T, &vox, nsp)
-                                      : trellis::uv_bake(dv, dV, df, dF, no_vp, T, &vox, nsp);
-        if (!boxuv && !bm.ok()) bm = trellis::uv_chart_project(dv, dV, df, dF, no_vp, T, &vox, nsp);
-        if (bm.ok()) {
-            if (pix) pixal3d_to_trellis_frame(bm.verts);
-            if (refine && cfg.refine_restore) trellis::restore_mesh_transform(bm.verts, refine_norm);
-            trellis::write_glb_textured(outglb.c_str(), bm.verts.data(), (int64_t)bm.verts.size()/3, bm.uv.data(),
-                                        bm.faces.data(), (int64_t)bm.faces.size()/3, bm.base.data(), bm.mr.data(), bm.T,
-                                        /*double_sided=*/rm.F() == 0, run_seed,
-                                        cfg.copyright.empty() ? nullptr : cfg.copyright.c_str(),
-                                        /*use_webp=*/cfg.webp != 0,
-                                        bm.nrm.empty() ? nullptr : bm.nrm.data(),
-                                        bm.tangents.empty() ? nullptr : bm.tangents.data());
-            std::string tex = outglb.substr(0, outglb.find_last_of('.')) + "_base.png";
-            stbi_write_png(tex.c_str(), bm.T, bm.T, 4, bm.base.data(), bm.T*4);
-            if (!bm.nrm.empty()) {
-                std::string ntex = outglb.substr(0, outglb.find_last_of('.')) + "_normal.png";
-                stbi_write_png(ntex.c_str(), bm.T, bm.T, 4, bm.nrm.data(), bm.T*4);
-            }
-            textured = true;
-            printf("      textured GLB (atlas %d, +%s%s)\n", bm.T, tex.c_str(), bm.nrm.empty() ? "" : ", +normal map");
-        } else printf("      uv_bake failed; falling back to vertex colors\n");
-    }
-    if (cfg.retopo && !textured) {
-        fprintf(stderr,"[trellis] textured POST unavailable for retopo\n");
-        return 1;
-    }
-    if (pix) pixal3d_to_trellis_frame(mesh.verts);   // untextured GLB and the .ply
-    if (refine && cfg.refine_restore) trellis::restore_mesh_transform(mesh.verts, refine_norm);
-    if (!textured)
-        trellis::write_glb(outglb.c_str(), mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(),
-                           colors.empty() ? nullptr : colors.data(), run_seed,
-                           cfg.copyright.empty() ? nullptr : cfg.copyright.c_str());
-    std::string ply = outglb.substr(0, outglb.find_last_of('.')) + ".ply";
-    trellis::write_ply(ply.c_str(), mesh.verts.data(), mesh.V(), mesh.faces.data(), mesh.F(), colors.empty() ? nullptr : colors.data());
-    printf("done in %.1fs -> %s (+ %s)\n", now() - t0, outglb.c_str(), ply.c_str());
-    return 0;
+    return export_textured_mesh(mesh, so.res, *pbr_coords, pbr6, pbr_res,
+                                dual_pbr6.empty() ? nullptr : &so.coords,
+                                dual_pbr6.empty() ? nullptr : &dual_pbr6,
+                                so.res, dual_pbr_path, colors, cfg, pix,
+                                (refine && cfg.refine_restore) ? &refine_norm : nullptr,
+                                retopo_driver, retopo_run, run_seed, t0,
+                                /*allow_untextured_fallback=*/true);
 }

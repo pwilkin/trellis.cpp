@@ -136,6 +136,161 @@ bool load_obj(const std::string& path, Mesh& out, std::string& err) {
     return true;
 }
 
+size_t ply_type_size(const std::string& t) {
+    if (t == "char" || t == "uchar" || t == "int8" || t == "uint8") return 1;
+    if (t == "short" || t == "ushort" || t == "int16" || t == "uint16") return 2;
+    if (t == "int" || t == "uint" || t == "float" || t == "int32" || t == "uint32" || t == "float32") return 4;
+    if (t == "double" || t == "float64") return 8;
+    return 0;
+}
+
+double read_ply_scalar_le(const uint8_t*& p, const std::string& t) {
+    if (t == "float" || t == "float32") { float v; std::memcpy(&v, p, 4); p += 4; return v; }
+    if (t == "double" || t == "float64") { double v; std::memcpy(&v, p, 8); p += 8; return v; }
+    if (t == "int" || t == "int32") { int32_t v; std::memcpy(&v, p, 4); p += 4; return v; }
+    if (t == "uint" || t == "uint32") { uint32_t v; std::memcpy(&v, p, 4); p += 4; return v; }
+    if (t == "short" || t == "int16") { int16_t v; std::memcpy(&v, p, 2); p += 2; return v; }
+    if (t == "ushort" || t == "uint16") { uint16_t v; std::memcpy(&v, p, 2); p += 2; return v; }
+    if (t == "char" || t == "int8") { int8_t v = (int8_t)*p++; return v; }
+    if (t == "uchar" || t == "uint8") { uint8_t v = *p++; return v; }
+    return 0.0;
+}
+
+bool load_ply(const std::string& path, Mesh& out, std::string& err) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { err = "cannot open " + path; return false; }
+    std::string line;
+    if (!std::getline(in, line) || line.rfind("ply", 0) != 0) {
+        err = "invalid PLY header in " + path;
+        return false;
+    }
+    bool binary_le = false, ascii = false;
+    int64_t n_verts = 0, n_faces = 0;
+    enum Section { NONE, VERT, FACE, OTHER } sec = NONE;
+    struct Prop { std::string type, name; bool is_list = false; std::string count_type; };
+    std::vector<Prop> vprops, fprops;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "end_header") break;
+        std::istringstream ss(line);
+        std::string kw;
+        ss >> kw;
+        if (kw == "format") {
+            std::string fmt; ss >> fmt;
+            if (fmt == "binary_little_endian") binary_le = true;
+            else if (fmt == "ascii") ascii = true;
+        } else if (kw == "element") {
+            std::string name; int64_t cnt = 0;
+            ss >> name >> cnt;
+            if (name == "vertex") { sec = VERT; n_verts = cnt; }
+            else if (name == "face") { sec = FACE; n_faces = cnt; }
+            else sec = OTHER;
+        } else if (kw == "property") {
+            Prop pr;
+            std::string a; ss >> a;
+            if (a == "list") {
+                pr.is_list = true;
+                ss >> pr.count_type >> pr.type >> pr.name;
+            } else {
+                pr.type = a;
+                ss >> pr.name;
+            }
+            if (sec == VERT) vprops.push_back(pr);
+            else if (sec == FACE) fprops.push_back(pr);
+        }
+    }
+    if (!binary_le && !ascii) { err = "unsupported PLY format in " + path; return false; }
+    if (n_verts <= 0 || n_verts > INT32_MAX || n_faces <= 0) { err = "empty or invalid PLY counts in " + path; return false; }
+    int ix = -1, iy = -1, iz = -1;
+    for (int i = 0; i < (int)vprops.size(); ++i) {
+        if (vprops[i].name == "x") ix = i;
+        else if (vprops[i].name == "y") iy = i;
+        else if (vprops[i].name == "z") iz = i;
+    }
+    if (ix < 0 || iy < 0 || iz < 0) { err = "PLY missing x/y/z vertex properties in " + path; return false; }
+
+    std::vector<float> verts;
+    std::vector<int32_t> faces;
+    verts.reserve((size_t)n_verts * 3);
+    faces.reserve((size_t)n_faces * 3);
+
+    if (ascii) {
+        for (int64_t v = 0; v < n_verts; ++v) {
+            if (!std::getline(in, line)) { err = "truncated PLY vertices in " + path; return false; }
+            std::istringstream ss(line);
+            float xyz[3] = {0, 0, 0};
+            for (int i = 0; i < (int)vprops.size(); ++i) {
+                double val = 0; ss >> val;
+                if (i == ix) xyz[0] = (float)val;
+                else if (i == iy) xyz[1] = (float)val;
+                else if (i == iz) xyz[2] = (float)val;
+            }
+            verts.insert(verts.end(), xyz, xyz + 3);
+        }
+        for (int64_t f = 0; f < n_faces; ++f) {
+            if (!std::getline(in, line)) { err = "truncated PLY faces in " + path; return false; }
+            std::istringstream ss(line);
+            int k = 0; ss >> k;
+            std::vector<int32_t> poly(k);
+            for (int j = 0; j < k; ++j) {
+                ss >> poly[j];
+                if (poly[j] < 0 || poly[j] >= n_verts) { err = "PLY face index out of range in " + path; return false; }
+            }
+            for (int j = 1; j + 1 < k; ++j) {
+                faces.push_back(poly[0]);
+                faces.push_back(poly[j]);
+                faces.push_back(poly[j + 1]);
+            }
+        }
+    } else {
+        std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const uint8_t* p = buf.data();
+        const uint8_t* end = buf.data() + buf.size();
+        for (int64_t v = 0; v < n_verts; ++v) {
+            float xyz[3] = {0, 0, 0};
+            for (int i = 0; i < (int)vprops.size(); ++i) {
+                size_t sz = ply_type_size(vprops[i].type);
+                if (!sz || p + sz > end) { err = "truncated binary PLY vertices in " + path; return false; }
+                double val = read_ply_scalar_le(p, vprops[i].type);
+                if (i == ix) xyz[0] = (float)val;
+                else if (i == iy) xyz[1] = (float)val;
+                else if (i == iz) xyz[2] = (float)val;
+            }
+            verts.insert(verts.end(), xyz, xyz + 3);
+        }
+        for (int64_t f = 0; f < n_faces; ++f) {
+            for (const auto& pr : fprops) {
+                if (pr.is_list) {
+                    size_t csz = ply_type_size(pr.count_type);
+                    size_t esz = ply_type_size(pr.type);
+                    if (!csz || !esz || p + csz > end) { err = "truncated binary PLY faces in " + path; return false; }
+                    int k = (int)read_ply_scalar_le(p, pr.count_type);
+                    if (k < 0 || p + (size_t)k * esz > end) { err = "truncated binary PLY face list in " + path; return false; }
+                    std::vector<int32_t> poly(k);
+                    for (int j = 0; j < k; ++j) poly[j] = (int32_t)read_ply_scalar_le(p, pr.type);
+                    if (pr.name == "vertex_indices" || pr.name == "vertex_index") {
+                        for (int j = 0; j < k; ++j)
+                            if (poly[j] < 0 || poly[j] >= n_verts) { err = "PLY face index out of range in " + path; return false; }
+                        for (int j = 1; j + 1 < k; ++j) {
+                            faces.push_back(poly[0]);
+                            faces.push_back(poly[j]);
+                            faces.push_back(poly[j + 1]);
+                        }
+                    }
+                } else {
+                    size_t sz = ply_type_size(pr.type);
+                    if (!sz || p + sz > end) { err = "truncated binary PLY face prop in " + path; return false; }
+                    p += sz;
+                }
+            }
+        }
+    }
+    if (faces.empty()) { err = "no faces in " + path; return false; }
+    out.verts = std::move(verts);
+    out.faces = std::move(faces);
+    return true;
+}
+
 }  // namespace
 
 bool load_mesh(const std::string& path, Mesh& out, std::string& err) {
@@ -151,11 +306,12 @@ bool load_mesh(const std::string& path, Mesh& out, std::string& err) {
     try {
         if (std::memcmp(magic, "glTF", 4) == 0 || ext == "glb" || ext == "gltf") return load_gltf(path, out, err);
         if (ext == "obj") return load_obj(path, out, err);
+        if (ext == "ply" || std::memcmp(magic, "ply\n", 4) == 0 || std::memcmp(magic, "ply\r", 4) == 0) return load_ply(path, out, err);
     } catch (const std::exception& e) {
         err = std::string("failed to load ") + path + ": " + e.what();
         return false;
     }
-    err = "unsupported mesh format (expected .glb, .gltf or .obj): " + path;
+    err = "unsupported mesh format (expected .glb, .gltf, .obj or .ply): " + path;
     return false;
 }
 

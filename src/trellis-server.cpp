@@ -46,6 +46,7 @@
 // Keeping the process resident avoids re-initializing the GPU backend on every request.
 #include "trellis_args.h"
 #include "trellis_run.h"
+#include "retopo_process.h"
 #include "httplib.h"
 
 #include <atomic>
@@ -67,6 +68,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <vector>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -101,12 +105,71 @@ void bad_request(httplib::Response& res, const std::string& msg) {
     res.set_content(msg + "\n", "text/plain");
 }
 
+bool parse_bool_str(const std::string& s, bool& out) {
+    if (s == "on" || s == "1" || s == "true") { out = true; return true; }
+    if (s == "off" || s == "0" || s == "false") { out = false; return true; }
+    return false;
+}
+
+bool parse_int_str(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end) return false;
+    out = (int)v;
+    return true;
+}
+
+bool parse_float_str(const std::string& s, float& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const float v = std::strtof(s.c_str(), &end);
+    if (end == s.c_str() || *end || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+std::string mesh_ext_for_upload(const std::string& filename, const std::string& bytes) {
+    if (bytes.size() >= 4 && bytes.compare(0, 4, "glTF") == 0) return ".glb";
+    if (bytes.size() >= 4 && (bytes.compare(0, 4, "ply\n") == 0 || bytes.compare(0, 4, "ply\r") == 0)) return ".ply";
+    const size_t dot = filename.find_last_of('.');
+    if (dot != std::string::npos) {
+        std::string ext = filename.substr(dot);
+        for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+        if (ext == ".glb" || ext == ".gltf" || ext == ".obj" || ext == ".ply") return ext;
+    }
+    return ".obj";
+}
+
+bool model_file_exists(const std::string& dir, const char* name) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(std::filesystem::path(dir) / name, ec);
+}
+
+bool retopo_driver_available() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+#ifdef _WIN32
+    return fs::is_regular_file(trellis::retopo_process::executable_directory() / "trellis-retopo-atlas.exe", ec);
+#elif defined(__linux__)
+    const fs::path driver = fs::canonical("/proc/self/exe", ec).parent_path() / "trellis-retopo-atlas";
+    return !ec && access(driver.c_str(), X_OK) == 0;
+#else
+    return false;
+#endif
+}
+
 // Field overrides shared by every endpoint that runs the pipeline. Returns false (with a 400
 // already set on `res`) on an invalid value.
 bool apply_common_fields(const httplib::Request& req, trellis::TrellisParams& p, httplib::Response& res) {
     if (req.has_file("seed")) p.seed = (uint32_t) atoi(req.get_file_value("seed").content.c_str());
     if (req.has_file("resolution")) p.set_res(atoi(req.get_file_value("resolution").content.c_str()));
-    if (req.has_file("bg_removal")) p.birefnet = (req.get_file_value("bg_removal").content == "birefnet") ? 1 : 0;
+    if (req.has_file("bg_removal")) {
+        const std::string& bg = req.get_file_value("bg_removal").content;
+        if (bg == "auto") p.birefnet = -1;
+        else if (bg == "birefnet") p.birefnet = 1;
+        else p.birefnet = 0;
+    }
     if (req.has_file("uv")) p.xatlas = (req.get_file_value("uv").content == "xatlas");
     if (req.has_file("band")) p.band = atoi(req.get_file_value("band").content.c_str());
     if (req.has_file("atlas")) {
@@ -124,13 +187,14 @@ bool apply_common_fields(const httplib::Request& req, trellis::TrellisParams& p,
             return false;
         }
     }
-    // Both families share one model directory (the Pixal3D flows carry a pixal3d_ prefix),
-    // so a single resident server can serve either -- the client just has to say which.
+    // Model families share one model directory, so a single resident server can serve
+    // TRELLIS.2, Pixal3D, or Direct3D-V3 per request.
     if (req.has_file("model")) {
         const std::string& m = req.get_file_value("model").content;
-        if      (m == "pixal3d") p.family = trellis::ModelFamily::Pixal3D;
-        else if (m == "trellis") p.family = trellis::ModelFamily::Trellis;
-        else { bad_request(res, "model must be trellis or pixal3d"); return false; }
+        if      (m == "pixal3d")  { p.family = trellis::ModelFamily::Pixal3D;  p.direct3d = false; }
+        else if (m == "trellis")  { p.family = trellis::ModelFamily::Trellis;  p.direct3d = false; }
+        else if (m == "direct3d") { p.family = trellis::ModelFamily::Direct3D; p.direct3d = true;  }
+        else { bad_request(res, "model must be trellis, pixal3d, or direct3d"); return false; }
     }
     // Camera, for pixal3d. Unlike every other knob these describe the IMAGE rather than the
     // run, so a launch-time default is close to useless on a server taking arbitrary uploads.
@@ -144,10 +208,119 @@ bool apply_common_fields(const httplib::Request& req, trellis::TrellisParams& p,
         }
     }
     if (req.has_file("texture")) {
-        const std::string& t = req.get_file_value("texture").content;
-        if      (t == "off" || t == "0" || t == "false") p.texture = false;
-        else if (t == "on"  || t == "1" || t == "true")  p.texture = true;
-        else { bad_request(res, "texture must be on or off"); return false; }
+        bool v = true;
+        if (!parse_bool_str(req.get_file_value("texture").content, v)) {
+            bad_request(res, "texture must be on or off");
+            return false;
+        }
+        p.texture = v;
+    }
+    if (req.has_file("tex_res")) {
+        const std::string& tr = req.get_file_value("tex_res").content;
+        if (tr == "auto") {
+            p.tex_res = -1;
+        } else {
+            int v = 0;
+            if (!parse_int_str(tr, v) || (v != 512 && v != 1024)) {
+                bad_request(res, "tex_res must be auto, 512, or 1024");
+                return false;
+            }
+            p.tex_res = v;
+        }
+    }
+    if (req.has_file("d3d_steps")) {
+        int v = 0;
+        if (!parse_int_str(req.get_file_value("d3d_steps").content, v) || v <= 0) {
+            bad_request(res, "d3d_steps must be a positive integer");
+            return false;
+        }
+        p.d3d_steps = v;
+    }
+    if (req.has_file("d3d_cfg")) {
+        float v = 0.0f;
+        if (!parse_float_str(req.get_file_value("d3d_cfg").content, v) || v < 0.0f) {
+            bad_request(res, "d3d_cfg must be a non-negative number");
+            return false;
+        }
+        p.d3d_cfg = v;
+    }
+    if (req.has_file("d3d_max_tokens")) {
+        int v = 0;
+        if (!parse_int_str(req.get_file_value("d3d_max_tokens").content, v) || v <= 0) {
+            bad_request(res, "d3d_max_tokens must be a positive integer");
+            return false;
+        }
+        p.d3d_max_tokens = v;
+    }
+    if (req.has_file("retopo")) {
+        bool v = false;
+        if (!parse_bool_str(req.get_file_value("retopo").content, v)) {
+            bad_request(res, "retopo must be on or off");
+            return false;
+        }
+        p.retopo = v;
+    }
+    if (req.has_file("retopo_grid")) {
+        int v = 0;
+        if (!parse_int_str(req.get_file_value("retopo_grid").content, v) || (v != 512 && v != 1024 && v != 1536)) {
+            bad_request(res, "retopo_grid must be 512, 1024, or 1536");
+            return false;
+        }
+        p.retopo_grid = v;
+    }
+    if (req.has_file("retopo_first_faces")) {
+        int v = 0;
+        if (!parse_int_str(req.get_file_value("retopo_first_faces").content, v) || v < 0) {
+            bad_request(res, "retopo_first_faces must be >= 0");
+            return false;
+        }
+        p.retopo_first_faces = v;
+    }
+    if (req.has_file("retopo_final_faces")) {
+        int v = 0;
+        if (!parse_int_str(req.get_file_value("retopo_final_faces").content, v) || v <= 0) {
+            bad_request(res, "retopo_final_faces must be > 0");
+            return false;
+        }
+        p.retopo_final_faces = v;
+    }
+    if (req.has_file("retopo_atlas")) {
+        int v = 0;
+        if (!parse_int_str(req.get_file_value("retopo_atlas").content, v) || (v != 1024 && v != 2048 && v != 4096)) {
+            bad_request(res, "retopo_atlas must be 1024, 2048, or 4096");
+            return false;
+        }
+        p.retopo_atlas = v;
+    }
+    if (req.has_file("retopo_no_weld_fill")) {
+        bool v = false;
+        if (!parse_bool_str(req.get_file_value("retopo_no_weld_fill").content, v)) {
+            bad_request(res, "retopo_no_weld_fill must be on or off");
+            return false;
+        }
+        p.retopo_no_weld_fill = v;
+    }
+    if (req.has_file("retopo_dual_pbr")) {
+        bool v = false;
+        if (!parse_bool_str(req.get_file_value("retopo_dual_pbr").content, v)) {
+            bad_request(res, "retopo_dual_pbr must be on or off");
+            return false;
+        }
+        p.retopo_dual_pbr = v;
+    }
+    if (p.retopo) {
+        if (p.retopo_grid == 0) p.retopo_grid = p.cascade ? p.hr_res : 512;
+        if (p.retopo_final_faces <= 0) p.retopo_final_faces = 50000;
+        if ((p.retopo_grid != 512 && p.retopo_grid != 1024 && p.retopo_grid != 1536) ||
+            p.retopo_first_faces < 0 || p.retopo_final_faces <= 0 ||
+            (p.retopo_atlas != 1024 && p.retopo_atlas != 2048 && p.retopo_atlas != 4096)) {
+            bad_request(res, "invalid retopo settings");
+            return false;
+        }
+        if (!p.texture) {
+            bad_request(res, "retopo requires texture=on");
+            return false;
+        }
     }
     if (req.has_file("normal_map")) {
         const std::string& n = req.get_file_value("normal_map").content;
@@ -327,6 +500,24 @@ std::shared_ptr<Job> make_job(const httplib::Request& req, httplib::Response& re
                              " use --model trellis, or pass a single image.");
             return nullptr;
         }
+        const bool has_tex_mesh = req.has_file("texture_mesh");
+        if (has_tex_mesh && (refine || p.direct3d || p.family == trellis::ModelFamily::Direct3D)) {
+            bad_request(res, "texture_mesh cannot be combined with /refine or model=direct3d");
+            return nullptr;
+        }
+        if ((images.size() > 1 || refine) && (p.family == trellis::ModelFamily::Direct3D || p.direct3d || has_tex_mesh)) {
+            bad_request(res, "model=direct3d and texture_mesh require a single image and cannot be combined with multi-view or /refine");
+            return nullptr;
+        }
+        if (p.retopo_dual_pbr) {
+            const bool dual_ok = p.retopo && p.tex_res == 512 &&
+                (p.direct3d || has_tex_mesh ||
+                 (p.family == trellis::ModelFamily::Trellis && p.cascade && p.hr_res == 1024));
+            if (!dual_ok) {
+                bad_request(res, "retopo_dual_pbr requires retopo=on and tex_res=512 (with trellis@1024, direct3d, or texture_mesh)");
+                return nullptr;
+            }
+        }
     }
 
     std::string mesh_bytes;
@@ -373,10 +564,34 @@ std::shared_ptr<Job> make_job(const httplib::Request& req, httplib::Response& re
     }
     p.output = stem + ".glb";
     if (refine) {
-        // Detected by magic: binary glTF, else treated as OBJ text (load_mesh re-checks).
-        p.refine_mesh = stem + (mesh_bytes.compare(0, 4, "glTF") == 0 ? "_mesh.glb" : "_mesh.obj");
+        // Detected by magic: binary glTF, else treated as OBJ/PLY (load_mesh re-checks).
+        const auto& mf = req.get_file_value("mesh");
+        p.refine_mesh = stem + "_mesh" + mesh_ext_for_upload(mf.filename, mesh_bytes);
         job->staged.push_back(p.refine_mesh);
         job->bytes.push_back(std::move(mesh_bytes));
+    }
+    if (req.has_file("texture_mesh")) {
+        const auto& tf = req.get_file_value("texture_mesh");
+        if (tf.content.size() < 4) { bad_request(res, "texture_mesh part is empty"); return nullptr; }
+        p.texture_mesh = stem + "_texmesh" + mesh_ext_for_upload(tf.filename, tf.content);
+        job->staged.push_back(p.texture_mesh);
+        job->bytes.push_back(tf.content);
+    }
+    if (req.has_file("coarse_mesh")) {
+        const auto& cf = req.get_file_value("coarse_mesh");
+        if (cf.content.size() < 4) { bad_request(res, "coarse_mesh part is empty"); return nullptr; }
+        p.coarse_mesh = stem + "_coarse" + mesh_ext_for_upload(cf.filename, cf.content);
+        p.family = trellis::ModelFamily::Direct3D;
+        p.direct3d = true;
+        job->staged.push_back(p.coarse_mesh);
+        job->bytes.push_back(cf.content);
+    }
+    if (req.has_file("geom_image")) {
+        const auto& gf = req.get_file_value("geom_image");
+        if (gf.content.size() < 4) { bad_request(res, "geom_image part is empty"); return nullptr; }
+        p.geom_image = stem + "_geom.png";
+        job->staged.push_back(p.geom_image);
+        job->bytes.push_back(gf.content);
     }
     return job;
 }
@@ -412,6 +627,7 @@ void execute(Job& job) {
     // trellis_run also writes sibling debug artifacts; clean them up too.
     std::remove((job.stem + ".ply").c_str());
     std::remove((job.stem + "_base.png").c_str());
+    std::remove((job.stem + "_normal.png").c_str());
     if (job.glb.empty()) job.error = error_message;
 }
 
@@ -586,8 +802,31 @@ int main(int argc, char** argv) {
     svr.Get("/health", [](const httplib::Request&, httplib::Response& res) {
         res.set_content("ok", "text/plain");
     });
-    svr.Get("/capabilities", [](const httplib::Request&, httplib::Response& res) {
-        res.set_content(R"({"multiview":true})", "application/json");
+    svr.Get("/capabilities", [&base](const httplib::Request&, httplib::Response& res) {
+        const std::string& M = base.models;
+        const bool has_trellis = model_file_exists(M, "ss_flow.gguf") &&
+                                 model_file_exists(M, "shape_flow_512.gguf") &&
+                                 model_file_exists(M, "shape_dec.gguf");
+        const bool has_pixal3d = model_file_exists(M, "pixal3d_ss_flow.gguf") &&
+                                 model_file_exists(M, "pixal3d_shape_flow_512.gguf");
+        const bool has_d3d_512 = model_file_exists(M, "dinov3_vithplus.gguf") &&
+                                 model_file_exists(M, "d3dv3_512.gguf");
+        const bool has_d3d_1024 = has_d3d_512 && model_file_exists(M, "d3dv3_1024.gguf");
+        const bool has_d3d_1536 = has_d3d_1024 && model_file_exists(M, "d3dv3_1536.gguf");
+        const bool has_tex_mesh = model_file_exists(M, "shape_enc.gguf") &&
+                                  model_file_exists(M, "tex_dec.gguf") &&
+                                  (model_file_exists(M, "tex_flow_512.gguf") || model_file_exists(M, "tex_flow_1024.gguf"));
+        const bool has_retopo = retopo_driver_available();
+        auto bstr = [](bool v) { return v ? "true" : "false"; };
+        std::string body = std::string("{\"multiview\":true,\"models\":{") +
+            "\"trellis\":" + bstr(has_trellis) +
+            ",\"pixal3d\":" + bstr(has_pixal3d) +
+            ",\"direct3d\":" + bstr(has_d3d_512) +
+            ",\"direct3d_1024\":" + bstr(has_d3d_1024) +
+            ",\"direct3d_1536\":" + bstr(has_d3d_1536) +
+            ",\"texture_mesh\":" + bstr(has_tex_mesh) +
+            "},\"retopo\":" + bstr(has_retopo) + "}";
+        res.set_content(body, "application/json");
     });
 
     // /generate and /refine: synchronous -- queue the job and hold the connection until it is

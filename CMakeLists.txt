@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(trellis_cpp VERSION 0.8.1 LANGUAGES CXX C)
+project(trellis_cpp VERSION 0.9.1 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -105,6 +105,8 @@ add_library(trellis_core STATIC
   src/sparse.cpp
   src/shape_decoder.cpp
   src/shape_encoder.cpp
+  src/direct3d_geom.cpp
+  src/direct3d_dit.cpp
   src/dual_grid.cpp
   src/preprocess.cpp
   src/uv_bake.cpp
@@ -474,6 +476,18 @@ set_target_properties(trellis-test-voxelize PROPERTIES BUILD_RPATH "${GGML_RPATH
 add_executable(trellis-test-shape-enc src/test_shape_enc.cpp)
 target_link_libraries(trellis-test-shape-enc PRIVATE trellis_core)
 set_target_properties(trellis-test-shape-enc PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-dinov3-hplus src/test_dinov3_hplus.cpp)
+target_link_libraries(trellis-test-dinov3-hplus PRIVATE trellis_core)
+set_target_properties(trellis-test-dinov3-hplus PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-d3dv3-dit src/test_d3dv3_dit.cpp)
+target_link_libraries(trellis-test-d3dv3-dit PRIVATE trellis_core)
+set_target_properties(trellis-test-d3dv3-dit PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+
+add_executable(trellis-test-d3dv3-geom src/test_d3dv3_geom.cpp)
+target_link_libraries(trellis-test-d3dv3-geom PRIVATE trellis_core)
+set_target_properties(trellis-test-d3dv3-geom PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
 add_executable(trellis-test-multiview src/test_multiview.cpp src/trellis_args.cpp)
 target_link_libraries(trellis-test-multiview PRIVATE trellis_core)

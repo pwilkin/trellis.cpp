@@ -126,12 +126,19 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
                 " use --model trellis, or pass a single image.";
         return false;
     }
+    if ((p.family == ModelFamily::Direct3D || p.direct3d || !p.texture_mesh.empty()) &&
+        (v.size() > 1 || !p.refine_mesh.empty())) {
+        error = "--model direct3d and --texture-mesh use single-image conditioning and cannot be combined with --view or --refine-mesh";
+        return false;
+    }
     out = std::move(v);
     return true;
 }
 
 const char* model_family_name(ModelFamily f) {
-    return f == ModelFamily::Pixal3D ? "pixal3d" : "trellis";
+    if (f == ModelFamily::Pixal3D) return "pixal3d";
+    if (f == ModelFamily::Direct3D) return "direct3d";
+    return "trellis";
 }
 
 void print_usage(const char* argv0, bool server) {
@@ -175,10 +182,20 @@ void print_usage(const char* argv0, bool server) {
         "                          (default on)\n"
         "      --copyright TEXT    glTF asset.copyright metadata\n"
         "  -m, --models DIR        GGUF model directory\n"
-        "      --model FAMILY      trellis (default) | pixal3d — which flow weights the model\n"
-        "                          directory holds. pixal3d swaps the DINOv3 cross-attention for\n"
-        "                          view-aligned projection conditioning; the samplers, decoders\n"
-        "                          and every postprocessing stage are shared.\n"
+        "      --model FAMILY      trellis (default) | pixal3d | direct3d — which model family\n"
+        "                          to run. pixal3d swaps DINOv3 cross-attention for view-aligned\n"
+        "                          projection; direct3d runs Direct3D-V3 sparse surface refinement\n"
+        "                          (paired with TRELLIS.2 PBR texturing unless --no-texture).\n"
+        "      --texture-mesh PATH texture an existing mesh (.glb/.gltf/.obj/.ply) from the input\n"
+        "                          image using TRELLIS.2 shape_enc + tex_flow + tex_dec\n"
+        "      --direct3d          alias for --model direct3d\n"
+        "      --coarse-mesh PATH  coarse input mesh (.glb/.gltf/.obj/.ply) for Direct3D-V3\n"
+        "                          (if omitted, TRELLIS.2 Stage-1 generates one automatically)\n"
+        "      --geom-image PATH   separate image for Direct3D-V3 geometry conditioning\n"
+        "                          (default: same as --image)\n"
+        "      --d3d-steps N       Direct3D-V3 flow-matching steps               (default 10)\n"
+        "      --d3d-cfg F         Direct3D-V3 CFG scale                         (default 7.0)\n"
+        "      --d3d-max-tokens N  Direct3D-V3 max active 8^3 patches per stage  (default 20000)\n"
         "      --fov DEG           pixal3d: horizontal field of view of the input image, which\n"
         "                          fixes the projection camera (default 49.13, Pixal3D's own).\n"
         "                          Upstream estimates this with MoGe-2; that model is not ported,\n"
@@ -323,9 +340,17 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--copyright")            { const char* v = need(a.c_str()); if (!v) return false; p.copyright = v; }
         else if (a == "-m" || a == "--models")  { const char* v = need(a.c_str()); if (!v) return false; p.models = v; }
         else if (a == "--model")                { const char* v = need(a.c_str()); if (!v) return false;
-                                                  if      (std::strcmp(v, "trellis") == 0) p.family = ModelFamily::Trellis;
-                                                  else if (std::strcmp(v, "pixal3d") == 0) p.family = ModelFamily::Pixal3D;
-                                                  else { fprintf(stderr, "[trellis] unknown model family: %s (trellis|pixal3d)\n", v); return false; } }
+                                                  if      (std::strcmp(v, "trellis") == 0)  { p.family = ModelFamily::Trellis;  p.direct3d = false; }
+                                                  else if (std::strcmp(v, "pixal3d") == 0)  { p.family = ModelFamily::Pixal3D;  p.direct3d = false; }
+                                                  else if (std::strcmp(v, "direct3d") == 0) { p.family = ModelFamily::Direct3D; p.direct3d = true;  }
+                                                  else { fprintf(stderr, "[trellis] unknown model family: %s (trellis|pixal3d|direct3d)\n", v); return false; } }
+        else if (a == "--texture-mesh")         { const char* v = need(a.c_str()); if (!v) return false; p.texture_mesh = v; }
+        else if (a == "--direct3d")             { p.family = ModelFamily::Direct3D; p.direct3d = true; }
+        else if (a == "--coarse-mesh")          { const char* v = need(a.c_str()); if (!v) return false; p.coarse_mesh = v; }
+        else if (a == "--geom-image")           { const char* v = need(a.c_str()); if (!v) return false; p.geom_image = v; }
+        else if (a == "--d3d-steps")            { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.d3d_steps) || p.d3d_steps <= 0) return false; }
+        else if (a == "--d3d-cfg")              { const char* v = need(a.c_str()); if (!v) return false; p.d3d_cfg = (float)atof(v); }
+        else if (a == "--d3d-max-tokens")       { const char* v = need(a.c_str()); if (!v) return false; if (!integer(v, p.d3d_max_tokens) || p.d3d_max_tokens <= 0) return false; }
         else if (a == "--fov" || a == "--mesh-scale" || a == "--extend-pixel") {
             const char* v = need(a.c_str()); if (!v) return false;
             std::string error;
@@ -349,7 +374,10 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "-s" || a == "--seed")    { const char* v = need(a.c_str()); if (!v) return false; p.seed = (uint32_t)atoi(v); }
         else if (a == "--res")                  { const char* v = need(a.c_str()); if (!v) return false; p.set_res(atoi(v)); }
         else if (a == "--max-tokens")           { const char* v = need(a.c_str()); if (!v) return false; p.max_tokens = atoi(v); }
-        else if (a == "--bg-removal")           { const char* v = need(a.c_str()); if (!v) return false; p.birefnet = (std::strcmp(v, "birefnet") == 0) ? 1 : 0; }
+        else if (a == "--bg-removal")           { const char* v = need(a.c_str()); if (!v) return false;
+                                                  if (std::strcmp(v, "auto") == 0) p.birefnet = -1;
+                                                  else if (std::strcmp(v, "birefnet") == 0) p.birefnet = 1;
+                                                  else p.birefnet = 0; }
         else if (a == "--birefnet")             { p.birefnet = 1; }
         else if (a == "--no-texture")           { p.texture = false; }
         else if (a == "--xatlas")               { p.xatlas = true; }
@@ -416,9 +444,11 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         fprintf(stderr,"[trellis] --retopo-no-weld-fill requires --retopo\n");
         return false;
     }
-    if (p.retopo_dual_pbr && (!p.retopo || p.family != ModelFamily::Trellis ||
-                              !p.cascade || p.hr_res != 1024 || p.tex_res != 512)) {
-        fprintf(stderr,"[trellis] --retopo-dual-pbr requires --model trellis, --retopo, --res 1024, and --tex-res 512\n");
+    const bool dual_pbr_ok = p.retopo && p.tex_res == 512 &&
+        (p.direct3d || !p.texture_mesh.empty() ||
+         (p.family == ModelFamily::Trellis && p.cascade && p.hr_res == 1024));
+    if (p.retopo_dual_pbr && !dual_pbr_ok) {
+        fprintf(stderr,"[trellis] --retopo-dual-pbr requires --retopo and --tex-res 512 (with --model trellis --res 1024, --model direct3d, or --texture-mesh)\n");
         return false;
     }
     return true;

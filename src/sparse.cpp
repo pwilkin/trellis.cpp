@@ -445,9 +445,11 @@ S2CResult sparse_s2c(const Model& m, const std::string& prefix,
     std::vector<float>().swap(hnorm);
     // ---- S2C of h (and the skip of x) on the host ----
     std::vector<float> h2((size_t)Cout * P, 0.0f), skip((size_t)Cout * P, 0.0f);
+    std::vector<uint8_t> subdiv((size_t)8 * P, 0);
     for (int i = 0; i < N; ++i) {
         const size_t p = (size_t)parent[(size_t)i];
         const int s = slot[(size_t)i];
+        subdiv[p * 8 + (size_t)s] = 1;
         std::copy_n(h1.data() + (size_t)C1 * i, C1, h2.data() + p * Cout + (size_t)s * C1);
         // packed x: channel s*Cin + c; skip output o averages packed channels [o*G, (o+1)*G)
         const float* xi = feats_in.data() + (size_t)Cin * i;
@@ -471,7 +473,7 @@ S2CResult sparse_s2c(const Model& m, const std::string& prefix,
     std::vector<int32_t> pnbr = build_neighbor_table(pc);
     std::vector<float> out = submconv_streamed(m, prefix + ".conv2", h2n.data(), Cout, pnbr, P, Cout);
     for (size_t k = 0; k < out.size(); ++k) out[k] += skip[k];
-    return { std::move(out), std::move(pc), Cout };
+    return { std::move(out), std::move(pc), Cout, std::move(subdiv) };
 }
 
 C2SResult sparse_c2s(const Model& m, const std::string& prefix,
