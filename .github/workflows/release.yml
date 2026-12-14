@@ -38,9 +38,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-retopo --target trellis-cli trellis-test-quad-topology trellis-test-quad-component-cover --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\build-retopo\trellis-test-quad-topology.exe
+          .\build-retopo\bin\trellis-test-quad-topology.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\build-retopo\trellis-test-quad-component-cover.exe
+          .\build-retopo\bin\trellis-test-quad-component-cover.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test stage launch and paths with spaces
         shell: pwsh
@@ -50,7 +50,7 @@ jobs:
           New-Item -ItemType File -Force (Join-Path $work 'source.post') | Out-Null
           @('v 0 0 0', 'v 1 0 0', 'v 1 1 0', 'v 0 1 0', 'f 1 2 3 4') |
             Set-Content (Join-Path $work 'quad.obj')
-          .\build-retopo\trellis-retopo-atlas.exe (Join-Path $work 'source.post') (Join-Path $work 'quad.obj') (Join-Path $work 'output.glb') 1024
+          .\build-retopo\bin\trellis-retopo-atlas.exe (Join-Path $work 'source.post') (Join-Path $work 'quad.obj') (Join-Path $work 'output.glb') 1024
           if ($LASTEXITCODE -eq 0) { throw 'Invalid smoke fixture was unexpectedly accepted' }
           if (-not (Test-Path (Join-Path $work 'output.retopo-topology.log'))) {
             throw 'Retopology driver did not launch the topology auditor'
@@ -235,9 +235,9 @@ jobs:
           set -e
           mkdir -p dist
           if [ "${{ matrix.os }}" = "windows" ]; then
-            cp build/trellis-server.exe dist/
-            cp build/trellis-cli.exe dist/
-            cp build/*.dll dist/ 2>/dev/null || true
+            cp build/bin/trellis-server.exe dist/
+            cp build/bin/trellis-cli.exe dist/
+            cp build/bin/*.dll dist/ 2>/dev/null || true
             if [ "${{ matrix.backend }}" = "cuda" ]; then
               # $CUDA_PATH is a Windows path (backslashes/spaces) that breaks bash
               # globbing. CUDA 13 also relocated the Windows runtime DLLs out of
@@ -257,9 +257,9 @@ jobs:
             ASSET="trellis-${{ matrix.release_backend || matrix.backend }}-windows-x64.zip"
             (cd dist && 7z a -y "../$ASSET" ./* >/dev/null)
           else
-            cp build/trellis-server dist/
-            cp build/trellis-cli dist/
-            cp -P build/libggml*.so* dist/ 2>/dev/null || true
+            cp build/bin/trellis-server dist/
+            cp build/bin/trellis-cli dist/
+            cp -P build/bin/libggml*.so* dist/ 2>/dev/null || true
             # The ROCm runtime comes from the shared TheRock SDK that Lemonade
             # installs per the user's gfx arch (via LD_LIBRARY_PATH), not bundled
             # here. CUDA has no such shared SDK, so bundle its runtime next to the

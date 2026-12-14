@@ -12,7 +12,7 @@ It ports the reference implementation at
 [microsoft/TRELLIS.2](https://github.com/microsoft/TRELLIS.2).
 
 ```
-./build/trellis-cli assets/goblin.png out/goblin.glb      # image -> UV-textured GLB (atlas + PBR)
+./build/bin/trellis-cli assets/goblin.png out/goblin.glb      # image -> UV-textured GLB (atlas + PBR)
 python tools/render_glb.py out/goblin.glb out/view.png    # quick multi-view render
 ```
 
@@ -121,7 +121,7 @@ cmake -S . -B build -DGGML_VULKAN=ON \
   -DTRELLIS_RETOPO_MATCHING=ON -DTRELLIS_RETOPO_COLLISION=ON
 cmake --build build --target trellis-cli -j
 mkdir -p out/retopo-work
-TMPDIR="$PWD/out/retopo-work" ./build/trellis-cli assets/goblin.png out/goblin-quads.glb \
+TMPDIR="$PWD/out/retopo-work" ./build/bin/trellis-cli assets/goblin.png out/goblin-quads.glb \
   --models /path/to/gguf --seed 42 --res 1024 --tex-res 512 \
   --retopo 512 0 900000 --retopo-no-weld-fill --retopo-dual-pbr \
   --retopo-atlas 4096 --retopo-workdir out/retopo-work
@@ -133,7 +133,7 @@ cmake -S . -B build-retopo -G Ninja -DGGML_VULKAN=ON -DGGML_OPENMP=OFF `
   -DTRELLIS_RETOPO_MATCHING=ON -DTRELLIS_RETOPO_COLLISION=ON
 cmake --build build-retopo --target trellis-cli --parallel
 New-Item -ItemType Directory -Force out/retopo-work | Out-Null
-.\build-retopo\trellis-cli.exe assets/goblin.png out/goblin-quads.glb `
+.\build-retopo\bin\trellis-cli.exe assets/goblin.png out/goblin-quads.glb `
   --models C:\path\to\gguf --seed 42 --res 1024 --tex-res 512 `
   --retopo 512 0 900000 --retopo-no-weld-fill --retopo-dual-pbr `
   --retopo-atlas 4096 --retopo-workdir out/retopo-work
@@ -455,7 +455,7 @@ driver, certificate, test-signing, and `HEXAGON_HTP_CERT` setup.
 List registered devices with `trellis-devices --init`. A typical NPU run uses:
 
 ```powershell
-build-arm64-hexagon\trellis-cli.exe input.png output.glb `
+build-arm64-hexagon\bin\trellis-cli.exe input.png output.glb `
   --models models\q4 --backend HTP --sched on --verbose
 ```
 

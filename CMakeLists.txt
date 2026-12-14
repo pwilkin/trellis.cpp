@@ -65,10 +65,10 @@ set(TRELLIS_BUILD_BACKEND "cpu")
 # it with #ifndef, so a compile definition is enough — no submodule patch).
 set(GGML_DIR ${CMAKE_SOURCE_DIR}/thirdparty/ggml)
 add_compile_definitions(GGML_MAX_NAME=128)
-# Colocate ggml's shared libs with our executables so they're found via $ORIGIN
-# both in the build tree and once packaged.
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+# Colocate ggml's shared libs with the executables ($ORIGIN lookup, build tree
+# and package alike). bin/ holds the whole runtime; the build root stays clean.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_subdirectory(thirdparty/ggml)
 set(GGML_RPATH "$ORIGIN")
 set(CMAKE_INSTALL_RPATH "$ORIGIN")
