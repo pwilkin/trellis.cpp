@@ -81,7 +81,8 @@ int drop_small_components(std::vector<float>& verts, std::vector<int32_t>& faces
 // mean of their edge midpoints plus one triangle per rim edge. The reference postprocess
 // runs this on the decoded mesh BEFORE the remesh (max_hole_perimeter=3e-2 in the
 // [-0.5,0.5] world cube) -- open cracks make the narrow-band in/out test ambiguous and
-// leak holes into the remeshed surface. In place; returns the number of holes filled.
+// leak holes into the remeshed surface. In place; returns the number of holes filled, or
+// -1 with the mesh untouched when a face references a vertex outside [0, verts.size()/3).
 int fill_holes(std::vector<float>& verts, std::vector<int32_t>& faces, float max_perimeter = 3e-2f);
 
 // Taubin (lambda/mu) shrink-free Laplacian smoothing. Strips the ~1-voxel stair-step noise
