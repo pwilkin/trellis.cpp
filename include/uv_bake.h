@@ -67,8 +67,10 @@ void decimate_simplify(const std::vector<float>& verts, int V, const std::vector
 // Garland-Heckbert quadrics + a skinny-triangle shape penalty + flip rejection + boundary
 // weighting, driven by the reference threshold ladder. Produces the reference's adaptive,
 // low-sliver triangulation from a dense dual-contour mesh, unlike the meshopt/FQMS path.
+// preserve_topology selects the CPU link condition check for this mesh only.
 void decimate_qem(const std::vector<float>& verts, int V, const std::vector<int32_t>& faces, int F,
-                  int target_faces, std::vector<float>& ov, std::vector<int32_t>& of);
+                  int target_faces, std::vector<float>& ov, std::vector<int32_t>& of,
+                  bool preserve_topology = false);
 
 // Drop connected components (shared-vertex face adjacency) whose face count is below
 // frac*(largest component's). Removes decode floaters + spurious ground fragments (which

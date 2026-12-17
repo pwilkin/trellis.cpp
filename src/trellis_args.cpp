@@ -244,6 +244,8 @@ void print_usage(const char* argv0, bool server) {
         "      --band N            narrow-band DC remesh band width (default: auto —\n"
         "                          res/512, i.e. 1 @512 / 2 @1024, which suppresses the\n"
         "                          res-1024 outer-skin speckle; N forces that width)\n"
+        "      --exterior          keep the outside of the textured remesh for solid\n"
+        "                          objects (fills cavities, uses CPU QEM; default off)\n"
         "      --faces N           QEM decimation face target, >= 1000 (default 300K @1024\n"
         "                          and @1536 / 150K @512). Lower = lighter asset, faster\n"
         "                          UV unwrap; e.g. 50000 for a game prop\n"
@@ -383,6 +385,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--xatlas")               { p.xatlas = true; }
         else if (a == "--box-uv")               { p.xatlas = false; }
         else if (a == "--dump-post")            { const char* v = need(a.c_str()); if (!v) return false; p.dump_post = v; }
+        else if (a == "--exterior")             { p.exterior = true; }
         else if (a == "--band")                 { const char* v = need(a.c_str()); if (!v) return false; p.band = atoi(v); }
         else if (a == "--decim")                { const char* v = need(a.c_str()); if (!v) return false; p.decim = atoi(v); }
         else if (a == "--faces")                { const char* v = need(a.c_str()); if (!v) return false;
@@ -439,6 +442,10 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
     {
         std::string error;
         if (!check_faces_compat(p, error)) { fprintf(stderr, "[trellis] %s\n", error.c_str()); return false; }
+    }
+    if (p.exterior && (!p.texture || p.retopo)) {
+        fprintf(stderr, "[trellis] --exterior requires the textured remesh without --retopo\n");
+        return false;
     }
     if (!p.retopo && p.retopo_no_weld_fill) {
         fprintf(stderr,"[trellis] --retopo-no-weld-fill requires --retopo\n");

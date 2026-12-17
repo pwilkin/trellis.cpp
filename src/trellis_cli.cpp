@@ -172,7 +172,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         const int dband = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
         trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(),
                                                           mesh.faces.data(), mesh.F(),
-                                                          dbvh, geom_res, dband);
+                                                          dbvh, geom_res, dband, 0.0f, cfg.exterior);
         if (rm.F() > 0) {
             trellis::clean_mesh(rm.V(), rm.faces);
             trellis::drop_small_components(rm.verts, rm.faces, 0.02f);
@@ -369,7 +369,7 @@ static int export_textured_mesh(trellis::Mesh& mesh,
         int remesh_band = cfg.band > 0 ? cfg.band : std::max(1, geom_res / 512);
         trellis::Mesh rm = trellis::remesh_narrow_band_dc(mesh.verts.data(), mesh.V(),
                                                           mesh.faces.data(), mesh.F(),
-                                                          bvh, geom_res, remesh_band);
+                                                          bvh, geom_res, remesh_band, 0.0f, cfg.exterior);
         if (rm.F() > 0) {
             trellis::clean_mesh(rm.V(), rm.faces);
             if (!std::getenv("TRELLIS_RETOPO_KEEP_COMPONENTS")) {
@@ -391,8 +391,8 @@ static int export_textured_mesh(trellis::Mesh& mesh,
                    cfg.faces > 0 ? "" : " (default)");
             fflush(stdout);
             trellis::decimate_qem(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3,
-                                  qem_target, dv, df);
-            if (!std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") &&
+                                  qem_target, dv, df, cfg.exterior);
+            if (!cfg.exterior && !std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") &&
                 !std::getenv("TRELLIS_QEM_COLLISION_GUARD")) {
                 trellis::weld_vertices(dv, df, nullptr, 1.0f / ((float)geom_res * 8.0f));
                 trellis::fill_small_holes(df);

@@ -71,9 +71,8 @@ inline uint64_t pack_cost(int id, float c) { uint32_t b; std::memcpy(&b, &c, 4);
 // only if it is the strict minimum-cost edge over every face incident to either endpoint,
 // so no two collapses in a round share a face or vertex (matches the CUDA propagate+own check).
 void simplify_round(std::vector<float>& verts, int& V, std::vector<int32_t>& faces, int& F,
-                    float lam_len, float lam_skinny, float thresh) {
+                    float lam_len, float lam_skinny, float thresh, bool preserve_topology) {
     auto vat = [&](int i) -> V3 { return {verts[3*i], verts[3*i+1], verts[3*i+2]}; };
-    const bool preserve_topology = std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") != nullptr;
     const bool collision_guard = std::getenv("TRELLIS_QEM_COLLISION_GUARD") != nullptr;
     float normal_cos2 = -1.0f;
     if (const char* setting = std::getenv("TRELLIS_QEM_MAX_NORMAL_CHANGE_DEG")) {
@@ -364,12 +363,12 @@ void simplify_round(std::vector<float>& verts, int& V, std::vector<int32_t>& fac
 } // namespace
 
 void decimate_qem(const std::vector<float>& in_verts, int V0, const std::vector<int32_t>& in_faces, int F0,
-                  int target_faces, std::vector<float>& ov, std::vector<int32_t>& of) {
+                  int target_faces, std::vector<float>& ov, std::vector<int32_t>& of, bool preserve_topology) {
     std::vector<float> verts = in_verts;
     std::vector<int32_t> faces = in_faces;
     int V = V0, F = F0;
     if (F <= target_faces) { ov = verts; of = faces; return; }
-    const bool preserve_topology = std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") != nullptr;
+    preserve_topology = preserve_topology || std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") != nullptr;
     const bool bounded_normals = std::getenv("TRELLIS_QEM_MAX_NORMAL_CHANGE_DEG") != nullptr;
     const bool collision_guard = std::getenv("TRELLIS_QEM_COLLISION_GUARD") != nullptr;
 
@@ -394,7 +393,7 @@ void decimate_qem(const std::vector<float>& in_verts, int V0, const std::vector<
     const float lam_len = 1e-2f, lam_skinny = 1e-3f;
     int prevF = F, stalls = 0;
     for (int round = 0; round < 400 && F > target_faces; ++round) {
-        simplify_round(verts, V, faces, F, lam_len, lam_skinny, thresh);
+        simplify_round(verts, V, faces, F, lam_len, lam_skinny, thresh, preserve_topology);
         if (F <= target_faces) break;
         int removed = prevF - F;
         if (removed <= 0) { if (++stalls >= 2) { thresh *= 10.0f; stalls = 0; } }

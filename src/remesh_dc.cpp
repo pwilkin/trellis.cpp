@@ -1,4 +1,5 @@
 #include "remesh_dc.h"
+#include "remesh_exterior.h"
 #include "tri_bvh.h"
 #include <algorithm>
 #include <atomic>
@@ -47,10 +48,13 @@ void parallel_for(int64_t n, const std::function<void(int64_t, int64_t)>& fn) {
 }  // namespace
 
 Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* ifaces, int64_t iF,
-                           const TriBvh& bvh, int res, int band, float project_back) {
+                           const TriBvh& bvh, int res, int band, float project_back, bool exterior) {
     (void)iV;
     Mesh out;
     if (iF == 0 || bvh.empty() || res <= 0) return out;
+    if (exterior && (band < 1 || band > res)) {
+        throw std::invalid_argument("exterior remesh requires a band width between 1 and the grid resolution");
+    }
 
     // Reference domain: the world cube is inflated by (res+3·band)/res so the
     // offset shell never touches the boundary; eps is the offset distance.
@@ -166,7 +170,7 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
         }
         cand.clear(); cand.shrink_to_fit();
     }
-    const int64_t Na = (int64_t)acoord.size() / 3;
+    int64_t Na = (int64_t)acoord.size() / 3;
     if (Na < 100) {
         fprintf(stderr, "  remesh: only %lld active voxels; skipping remesh\n", (long long)Na);
         return out;
@@ -201,6 +205,33 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
             fvert[i] = (h.face >= 0 ? std::sqrt(h.dist2) : eps + 2 * cell) - eps;
         }
     });
+    if (exterior) {
+        // Only add voxels around new crossings. The original active set was
+        // sampled near the two offset surfaces, not across a bridged hole.
+        const int radius = 2 * std::min(band, std::max(1, res / 512));
+        auto ensure = [&](int x, int y, int z, const remesh_exterior::Grid& solid) {
+            auto it = vmap.find(key3(x, y, z));
+            if (it != vmap.end() && it->second < Nv && fvert[it->second] < 0) {
+                return;
+            }
+            for (int mask = 0; mask < 8; ++mask) {
+                const int a = x - (mask & 1), b = y - ((mask >> 1) & 1), c = z - ((mask >> 2) & 1);
+                if (!vox.emplace(key3(a, b, c), int(Na)).second) {
+                    continue;
+                }
+                acoord.insert(acoord.end(), {a, b, c});
+                ++Na;
+                for (int corner = 0; corner < 8; ++corner) {
+                    int i = a + (corner & 1), j = b + ((corner >> 1) & 1), k = c + ((corner >> 2) & 1);
+                    if (vmap.emplace(key3(i, j, k), int(fvert.size())).second) {
+                        vcoord.insert(vcoord.end(), {i, j, k});
+                        fvert.push_back(solid.contains(i, j, k) ? -0.5f * cell : 0.5f * cell);
+                    }
+                }
+            }
+        };
+        remesh_exterior::fill(res, radius, cell, acoord, vcoord, fvert, ensure);
+    }
     auto fval = [&](int x, int y, int z) -> float {
         auto it = vmap.find(key3(x, y, z));
         return it == vmap.end() ? 1e9f : fvert[it->second];
@@ -258,7 +289,8 @@ Mesh remesh_narrow_band_dc(const float* iverts, int64_t iV, const int32_t* iface
             for (const auto& perm : PERM) {
                 const int tet[4] = {corner[0], corner[1 << perm[0]],
                                     corner[(1 << perm[0]) | (1 << perm[1])], corner[7]};
-                int inside[3], outside[3], ni = 0, no = 0;
+                // Interior cells can have all four corners on the same side.
+                int inside[4], outside[4], ni = 0, no = 0;
                 for (int t = 0; t < 4; ++t)
                     (fvert[tet[t]] < 0 ? inside[ni++] : outside[no++]) = tet[t];
                 if (!ni || !no) continue;
