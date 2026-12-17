@@ -73,6 +73,7 @@ struct TrellisParams {
                                 // as background and the model then generates holes there.)
     bool texture  = true;       // texture flow + UV bake (else geometry-only)
     bool xatlas   = true;       // xatlas UV unwrap (else voxel-native box projection)
+    bool exterior = false;      // fill enclosed air before contouring the textured UDF band
     int  band     = 0;          // narrow-band DC remesh band width (remesh_dc.h).
                                 //   0 = auto: scale with resolution (res/512) so the
                                 //   smoothing offset is resolution-independent — 1 @512,

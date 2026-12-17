@@ -5,7 +5,8 @@
 //                      fields "seed", "resolution" (512/1024/1536), "bg_removal"
 //                      (threshold|birefnet), "uv" (xatlas = default, unique
 //                      chart space; box = faster projection), "band" (narrow-band
-//                      DC remesh band width, default 1 — see --band), "model"
+//                      DC remesh band width, see --band), "exterior" (on|off,
+//                      keep the outer surface of a solid, default off), "model"
 //                      (trellis|pixal3d — one directory holds both), "faces"
 //                      (QEM decimation face target, >= 1000 or "auto" — see
 //                      --faces), "atlas" (UV atlas px, 256..8192 or "auto"),
@@ -307,6 +308,14 @@ bool apply_common_fields(const httplib::Request& req, trellis::TrellisParams& p,
             return false;
         }
         p.retopo_dual_pbr = v;
+    }
+    if (req.has_file("exterior") && !parse_bool_str(req.get_file_value("exterior").content, p.exterior)) {
+        bad_request(res, "exterior must be on or off");
+        return false;
+    }
+    if (p.exterior && (!p.texture || p.retopo)) {
+        bad_request(res, "exterior requires texture=on and retopo=off");
+        return false;
     }
     if (p.retopo) {
         if (p.retopo_grid == 0) p.retopo_grid = p.cascade ? p.hr_res : 512;

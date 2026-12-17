@@ -198,7 +198,7 @@ camera flag (MoGe-2 estimation is not ported) and the known gaps.
 The postprocess matches the reference pipeline op for op (see
 `docs/spec/27-reference-postprocess.md` / `28-divergence-matrix.md`): the raw
 dual-grid mesh is welded and hole-filled, **remeshed with narrow-band UDF dual
-contouring** into a single clean manifold, quadric-simplified to the face budget,
+contouring**, quadric-simplified to the face budget,
 coarse-clustered with the reference's bottom-up normal-cone merge, unwrapped with
 stock xatlas per cluster and packed at auto resolution (UVs normalized to fill the
 full atlas), shaded per texel by trilinear sampling of the voxel PBR volume (with
@@ -209,6 +209,26 @@ quality is at parity with the reference CUDA postprocess on identical inputs.
 
 Prefer the CLI flags above. The corresponding `TRELLIS_*` environment variables remain
 available for test binaries and backwards-compatible automation.
+
+### Exterior remesh for solid objects
+
+The default remesh follows both sides of an unsigned distance band. A solid
+character can acquire a second wall just inside its surface, even when both
+walls belong to one connected mesh. To keep the outside for rigging or
+remeshing, use `trellis-cli input.png model.glb --exterior` or send the
+multipart field `exterior=on` to the server. Each request can override the
+launch setting with `exterior=on` or `exterior=off`.
+
+This option fills enclosed air before contouring and uses topology-preserving
+CPU simplification on the QEM path. It can close small openings and remove
+intentional cavities. Leave it off for hollow objects. Larger openings can
+still let air reach the interior. The mode requires textured generation and
+is incompatible with `--retopo`. It defaults to off.
+
+To compare the same decoded geometry, run `post-replay` with and without
+`--exterior` on a `TRELLIS_DUMP_POST` capture. Match the original band width
+with `--band` (replay defaults to 1). The CPU regression test needs NumPy
+and no model weights. Run `python3 tools/test_exterior.py build/post-replay`.
 
 ### Multi-view
 
@@ -307,7 +327,8 @@ POST /generate      multipart/form-data with an "image" file part; optional text
                     (512/1024/1536), "bg_removal" (auto|threshold|birefnet), "uv"
                     (xatlas|box), "texture" (on|off), "tex_res" (auto|512|1024),
                     "faces" (QEM face target, >= 1000 or "auto"), "atlas" (256..8192
-                    or "auto"), "normal_map" (on|off), "webp" (on|off), Direct3D-V3
+                    or "auto"), "exterior" (on|off), "normal_map" (on|off),
+                    "webp" (on|off), Direct3D-V3
                     options ("d3d_steps", "d3d_cfg", "d3d_max_tokens") and optional
                     file parts ("texture_mesh", "coarse_mesh", "geom_image"), Pixal3D
                     camera ("fov", "mesh_scale", "extend_pixel"), and quad retopo
