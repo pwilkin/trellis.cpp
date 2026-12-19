@@ -1,4 +1,5 @@
 #include "trellis_debug.h"
+#include "trellis_model.h"
 
 #include <functional>
 #include <condition_variable>
@@ -95,6 +96,7 @@ static ggml_status run_instrumented(const char* label, const char* target, int n
 }
 
 ggml_status compute_graph(ggml_backend_t backend, ggml_cgraph* graph, const char* label) {
+    if (!check_repacked_weight_uses(graph)) return GGML_STATUS_FAILED;
     const int n = graph ? ggml_graph_n_nodes(graph) : 0;
     return run_instrumented(label, backend ? ggml_backend_name(backend) : "?", n,
                             [&] { return ggml_backend_graph_compute(backend, graph); },
@@ -102,6 +104,7 @@ ggml_status compute_graph(ggml_backend_t backend, ggml_cgraph* graph, const char
 }
 
 ggml_status compute_graph_sched(ggml_backend_sched_t sched, ggml_cgraph* graph, const char* label) {
+    if (!check_repacked_weight_uses(graph)) return GGML_STATUS_FAILED;
     const int n = graph ? ggml_graph_n_nodes(graph) : 0;
     return run_instrumented(
         label, "sched", n,
