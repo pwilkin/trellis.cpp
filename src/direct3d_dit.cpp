@@ -263,7 +263,10 @@ static std::vector<float> run_graph(const Model& m, ggml_context* c, T* out,
     for (const auto& kv : inputs) {
         ggml_backend_tensor_set(kv.first, kv.second, 0, ggml_nbytes(kv.first));
     }
-    if (ggml_backend_graph_compute(m.backend, g) != GGML_STATUS_SUCCESS) {
+    // This path calls the backend directly instead of compute_graph(), so run the
+    // --cpu-repack guard here too.
+    if (!check_repacked_weight_uses(g) ||
+        ggml_backend_graph_compute(m.backend, g) != GGML_STATUS_SUCCESS) {
         ggml_gallocr_free(alloc);
         throw std::runtime_error("d3d: graph compute failed");
     }
