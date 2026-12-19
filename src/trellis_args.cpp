@@ -271,6 +271,8 @@ void print_usage(const char* argv0, bool server) {
         "      --fa-f32            use BF16 K/V + F32 accumulation (HTP opt-out)\n"
         "      --no-fa             disable FlashAttention\n"
         "      --require-gpu       refuse CPU fallback\n"
+        "      --cpu-repack        CPU backend: repack quantized weights for faster matmuls\n"
+        "                          (AMX on recent Xeons; experimental, default off)\n"
         "      --threads N         CPU backend threads      (default all cores)\n"
         "      --gss F  --gsh F    guidance strengths\n"
         "      --host H  --port P  trellis-server bind address\n"
@@ -417,6 +419,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--fa-f32")               { p.fa_fast = 0; }
         else if (a == "--no-fa")                { p.no_fa = true; }
         else if (a == "--require-gpu")          { p.require_gpu = true; }
+        else if (a == "--cpu-repack")           { p.cpu_repack = true; }
         else if (a == "--threads")              { const char* v = need(a.c_str()); if (!v) return false; p.threads = atoi(v); }
         else if (a == "--gss")                  { const char* v = need(a.c_str()); if (!v) return false; p.gss = (float)atof(v); }
         else if (a == "--gsh")                  { const char* v = need(a.c_str()); if (!v) return false; p.gsh = (float)atof(v); }

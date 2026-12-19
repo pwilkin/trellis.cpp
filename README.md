@@ -177,6 +177,7 @@ Other useful CLI flags:
 | `--fa-fast` / `--fa-f32` | select fast F16 or BF16/F32 FlashAttention accumulation |
 | `--verbose` | graph timings and progress heartbeats for long-running stages |
 | `--require-gpu` | fail instead of falling back to the (very slow, RAM-hungry) CPU path |
+| `--cpu-repack` | CPU backend only: store quantized matrix weights in ggml-cpu's repacked layout (AMX tiles on Xeons that have AMX). Experimental, off by default |
 
 ### Pixal3D
 

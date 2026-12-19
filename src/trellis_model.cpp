@@ -34,11 +34,32 @@ int trellis_fseek64(FILE* f, int64_t offset, int origin) {
     return fseeko(f, (off_t) offset, origin);
 #endif
 }
+
+// Would `dev` run a MUL_MAT whose weight is `w` stored in a buffer of type `buft`?
+// Same probe as llama.cpp's weight_buft_supported(): build the op on a no-alloc context,
+// point the weight at a zero-size buffer of the candidate type, and ask supports_op.
+// The CPU extra buffer types answer from the weight's type, shape and buffer.
+bool weight_buft_supports_mul_mat(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft,
+                                  const ggml_tensor* w) {
+    ggml_init_params params = { 3 * ggml_tensor_overhead(), nullptr, /*no_alloc=*/true };
+    ggml_context* ctx = ggml_init(params);
+    if (!ctx) return false;
+    ggml_tensor* wt = ggml_new_tensor(ctx, w->type, GGML_MAX_DIMS, w->ne);
+    ggml_tensor* x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[0], 512);
+    ggml_tensor* op = ggml_mul_mat(ctx, wt, x);
+    ggml_backend_buffer_t probe = ggml_backend_buft_alloc_buffer(buft, 0);
+    wt->buffer = probe;
+    const bool ok = probe && ggml_backend_dev_supports_op(dev, op);
+    if (probe) ggml_backend_buffer_free(probe);
+    ggml_free(ctx);
+    return ok;
+}
 }  // namespace
 
 namespace trellis {
 
 bool g_require_gpu = false;   // --require-gpu; set by trellis_run
+bool g_cpu_repack  = false;   // --cpu-repack;  set by trellis_run (or TRELLIS_CPU_REPACK=1)
 int  g_cpu_threads = 0;       // --threads; 0 = all cores. Set by trellis_run.
 std::string g_backend;        // --backend NAME;  set by trellis_run
 
@@ -296,16 +317,17 @@ Model Model::load(const std::string& path, int gpu) {
     m.on_gpu  = !ggml_backend_is_cpu(m.backend);
 
     // Backends can expose an extra buffer type that performs device-specific weight
-    // repacking during upload. Hexagon requires this for its tiled quantized matmuls.
+    // repacking during upload. Hexagon requires this for its tiled quantized matmuls; on the
+    // CPU it is opt-in (--cpu-repack) and gated per tensor below.
+    const bool on_cpu = ggml_backend_is_cpu(m.backend);
+    ggml_backend_dev_t dev = ggml_backend_get_device(m.backend);
     ggml_backend_buffer_type_t repack_buft = nullptr;
     {
-        ggml_backend_dev_t dev = ggml_backend_get_device(m.backend);
         ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        // CPU repacking requires a per-tensor support check that this loader does not yet
-        // implement, so keep the generic CPU path unchanged.
-        if (dev && ggml_backend_is_cpu(m.backend)) {
+        if (dev && on_cpu && !cpu_repack_enabled()) {
             if (verbose())
-                fprintf(stderr, "[trellis:dbg] extra-bufts: skipped on the CPU backend\n");
+                fprintf(stderr, "[trellis:dbg] extra-bufts: skipped on the CPU backend "
+                                "(--cpu-repack or TRELLIS_CPU_REPACK=1 enables it)\n");
             reg = nullptr;
         }
         void*              raw = reg ? ggml_backend_reg_get_proc_address(
@@ -321,9 +343,15 @@ Model Model::load(const std::string& path, int gpu) {
                     repack_buft ? ggml_backend_buft_name(repack_buft) : "(none)");
     }
 
-    // Only matrix weights of types supported by the Hexagon repack buffer are eligible.
-    auto repackable = [](const ggml_tensor* t) {
-        if (ggml_n_dims(const_cast<ggml_tensor*>(t)) < 2) return false;
+    // Hexagon: only matrix weights of the types its repack buffer supports are eligible.
+    // CPU: the extra buffer types (AMX, the x86/ARM repack) each accept a different set of
+    // types and shapes, so ask the device about every 2D quantized weight instead. 2D only,
+    // because conv and sparse-conv weights (3D/4D) are read through casts, not MUL_MAT.
+    auto repackable = [&](const ggml_tensor* t) {
+        if (on_cpu)
+            return ggml_n_dims(t) == 2 && ggml_is_quantized(t->type) &&
+                   weight_buft_supports_mul_mat(dev, repack_buft, t);
+        if (ggml_n_dims(t) < 2) return false;
         switch (t->type) {
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q8_0:
@@ -444,6 +472,50 @@ void Model::free() {
     ctx_host = nullptr; ctx_repack = nullptr;
     backend = nullptr; gguf = nullptr; meta = nullptr;
     tensors.clear();
+}
+
+bool cpu_repack_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("TRELLIS_CPU_REPACK");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return g_cpu_repack || env;
+}
+
+bool check_repacked_weight_uses(ggml_cgraph* graph) {
+    if (!graph || !cpu_repack_enabled()) return true;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        ggml_tensor* node = ggml_graph_node(graph, i);
+        switch (node->op) {   // metadata-only ops; their consumers are checked instead
+            case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: continue;
+            default: break;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor* src = node->src[s];
+            if (!src) continue;
+            // Resolve views to the tensor that owns the bytes; at this point only weights
+            // are guaranteed to have a buffer, and views of them may not be set up yet.
+            const ggml_tensor* base = src->view_src ? src->view_src : src;
+            if (!base->buffer || ggml_backend_buffer_is_host(base->buffer)) continue;
+            ggml_backend_dev_t dev =
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(base->buffer));
+            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) continue;
+            const bool ok = node->op == GGML_OP_MUL_MAT && s == 0 && src == base &&
+                            ggml_backend_dev_supports_op(dev, node);
+            if (!ok) {
+                fprintf(stderr,
+                        "[trellis] cpu-repack: weight '%s' (%s buffer) is used by %s node '%s' "
+                        "as src%d%s, which the repacked layout cannot compute. "
+                        "Run without --cpu-repack / TRELLIS_CPU_REPACK.\n",
+                        ggml_get_name(base), ggml_backend_buffer_name(base->buffer),
+                        ggml_op_desc(node), ggml_get_name(node), s,
+                        src == base ? "" : " (through a view)");
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 std::vector<float> tensor_to_f32(ggml_tensor* t) {

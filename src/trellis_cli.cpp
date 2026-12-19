@@ -988,6 +988,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         trellis::g_fa_fast = requested_backend.empty() ? -1 : (fa_auto_htp ? 1 : 0);
     }
     trellis::g_require_gpu = cfg.require_gpu;
+    trellis::g_cpu_repack  = cfg.cpu_repack;
     trellis::g_cpu_threads = cfg.threads;
     trellis::g_backend = cfg.backend;
     trellis::set_verbose(cfg.verbose);

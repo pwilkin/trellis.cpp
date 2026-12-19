@@ -12,6 +12,7 @@ struct gguf_context;
 struct ggml_backend;
 struct ggml_backend_buffer;
 struct ggml_backend_sched;
+struct ggml_cgraph;
 
 namespace trellis {
 
@@ -53,5 +54,16 @@ struct Model {
 
 // Read a tensor's full contents back to host as float32 (handles f16/f32).
 std::vector<float> tensor_to_f32(ggml_tensor* t);
+
+// --cpu-repack / TRELLIS_CPU_REPACK=1: on the CPU backend, upload eligible quantized matrix weights into
+// ggml-cpu's extra buffer type (AMX tiles on Xeons with AMX, the generic repack elsewhere)
+// for faster MUL_MAT. Off by default.
+bool cpu_repack_enabled();
+
+// With CPU repack on, a repacked weight is only valid as the direct weight (src0) of an op
+// its buffer type supports. Any other use (a cast, a copy, a view) would read the repacked
+// layout as plain GGUF data and give wrong numbers without an error. Returns false, and
+// names the node and the weight, if `graph` has such a use. Always true when repack is off.
+bool check_repacked_weight_uses(ggml_cgraph* graph);
 
 } // namespace trellis

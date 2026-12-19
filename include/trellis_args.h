@@ -13,6 +13,7 @@ extern bool g_sparse_cast_f32;  // defined in sparse.cpp        (TRELLIS_F32)
 extern bool g_no_fa;            // defined in dit.cpp           (TRELLIS_NOFA)
 extern int  g_fa_fast;          // defined in dit.cpp: -1 auto/env, 0 BF16/F32, 1 F16/fast
 extern bool g_require_gpu;      // defined in trellis_model.cpp (TRELLIS_REQUIRE_GPU)
+extern bool g_cpu_repack;       // defined in trellis_model.cpp (TRELLIS_CPU_REPACK)
 extern int  g_cpu_threads;      // defined in trellis_model.cpp (TRELLIS_THREADS)
 extern std::string g_backend;   // defined in trellis_model.cpp (TRELLIS_BACKEND)
 
@@ -95,6 +96,7 @@ struct TrellisParams {
     bool no_fa    = false;      // disable FlashAttention (manual softmax)
     int  fa_fast  = -1;         // FA precision: -1 auto (fast on HTP), 0 BF16/F32, 1 F16/fast
     bool require_gpu = false;   // refuse CPU fallback if no GPU is usable
+    bool cpu_repack  = false;   // CPU backend: repacked (AMX / x86 / ARM) weights for MUL_MAT
     float gss = 7.5f;           // sparse-structure guidance strength
     float gsh = 7.5f;           // shape-SLAT guidance strength
     bool voxply = false;        // dump out/myvox.ply              (debug)
