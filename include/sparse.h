@@ -49,7 +49,7 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
 // Parents are coord/2 in lexicographic (x,y,z) order (the reference's unique() of the linear
 // code); child slot s = lx + 2*ly + 4*lz holds fine channel c at s*C + c. Host-orchestrated and
 // streamed in bounded chunks like sparse_c2s (the fine level can be tens of millions of voxels).
-struct S2CResult { std::vector<float> feats; std::vector<std::array<int,3>> coords; int C = 0; };
+struct S2CResult { std::vector<float> feats; std::vector<std::array<int,3>> coords; int C = 0; std::vector<uint8_t> subdiv; };
 S2CResult sparse_s2c(const Model& m, const std::string& prefix,
                      const std::vector<float>& feats_in, int Cin,
                      const std::vector<std::array<int,3>>& coords, int Cout);

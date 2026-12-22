@@ -28,4 +28,10 @@ std::vector<float> normalize_cutout(const std::vector<unsigned char>& rgb, int s
 // -> [3,S,S] torch CHW. The NAF guide branch (Pixal3D) consumes the raw [0,1] image, not the
 // normalized one that feeds DINOv3.
 std::vector<float> cutout_to_chw01(const std::vector<unsigned char>& rgb, int sz, int S);
+
+// Direct3D-V3 image preprocessing: tight alpha>0 crop, composite over gray (127),
+// BGR channel swap (matching direct3d/utils/image.py), pad square with white (255),
+// resize to SxS, ImageNet-normalize -> [3,S,S] torch CHW.
+// Input `rgba` is premultiplied RGBA uint8 of size `sz x sz` (as returned by birefnet_cutout / threshold_cutout).
+std::vector<float> normalize_cutout_direct3d(const std::vector<unsigned char>& rgba, int sz, int S);
 } // namespace trellis

@@ -79,8 +79,8 @@ if(TRELLIS_RETOPO_COLLISION)
       CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} "CFLAGS=-O2 -std=gnu17"
         <SOURCE_DIR>/configure --prefix=${TRELLIS_RETOPO_PREFIX}
         --enable-static --disable-shared --with-pic
-      BUILD_COMMAND ${TRELLIS_RETOPO_MAKE}
-      INSTALL_COMMAND ${TRELLIS_RETOPO_MAKE} install
+      BUILD_COMMAND ${TRELLIS_RETOPO_MAKE} ACLOCAL=true AUTOCONF=true AUTOMAKE=true AUTOHEADER=true MAKEINFO=true
+      INSTALL_COMMAND ${TRELLIS_RETOPO_MAKE} ACLOCAL=true AUTOCONF=true AUTOMAKE=true AUTOHEADER=true MAKEINFO=true install
       BUILD_BYPRODUCTS ${TRELLIS_RETOPO_PREFIX}/lib/libgmp.a)
     ExternalProject_Add(trellis_mpfr_build
       SOURCE_DIR ${trellis_mpfr_source_SOURCE_DIR}
@@ -89,8 +89,8 @@ if(TRELLIS_RETOPO_COLLISION)
       CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} "CFLAGS=-O2 -std=gnu17"
         <SOURCE_DIR>/configure --prefix=${TRELLIS_RETOPO_PREFIX}
         --with-gmp=${TRELLIS_RETOPO_PREFIX} --enable-static --disable-shared --with-pic
-      BUILD_COMMAND ${TRELLIS_RETOPO_MAKE}
-      INSTALL_COMMAND ${TRELLIS_RETOPO_MAKE} install
+      BUILD_COMMAND ${TRELLIS_RETOPO_MAKE} ACLOCAL=true AUTOCONF=true AUTOMAKE=true AUTOHEADER=true MAKEINFO=true
+      INSTALL_COMMAND ${TRELLIS_RETOPO_MAKE} ACLOCAL=true AUTOCONF=true AUTOMAKE=true AUTOHEADER=true MAKEINFO=true install
       BUILD_BYPRODUCTS ${TRELLIS_RETOPO_PREFIX}/lib/libmpfr.a
       DEPENDS trellis_gmp_build)
 

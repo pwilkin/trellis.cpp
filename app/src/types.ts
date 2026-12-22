@@ -4,6 +4,22 @@ export type Resolution = 512 | 1024 | 1536;
 export type BgRemoval = "auto" | "birefnet" | "threshold";
 export type Uv = "xatlas" | "box";
 export type FrontAxis = "-y" | "+y" | "+x" | "-x" | "ref-z" | "ref-x";
+export type ModelMode = "trellis" | "direct3d" | "pixal3d" | "texture-mesh";
+export type TexRes = "auto" | 512 | 1024;
+export type RetopoAtlas = 1024 | 2048 | 4096;
+
+export interface ServerCapabilities {
+  multiview?: boolean;
+  models?: {
+    trellis?: boolean;
+    pixal3d?: boolean;
+    direct3d?: boolean;
+    direct3d_1024?: boolean;
+    direct3d_1536?: boolean;
+    texture_mesh?: boolean;
+  };
+  retopo?: boolean;
+}
 
 /** The server accepts at most this many images per request (front + extra views). */
 export const MAX_VIEWS = 12;
@@ -17,14 +33,39 @@ export interface ExtraView {
   el: number;
 }
 
-/** Generation knobs mapped onto trellis-server's POST /generate form fields. */
+/** Optional mesh/image uploads for Direct3D-V3 and standalone mesh texturing. */
+export interface ExtraFiles {
+  textureMesh?: File | null;
+  coarseMesh?: File | null;
+  geomImage?: Blob | null;
+}
+
+/** Generation knobs mapped onto trellis-server's POST /jobs and POST /generate form fields. */
 export interface GenParams {
+  model?: ModelMode;
   resolution: Resolution;
   seed: number;
   bgRemoval: BgRemoval;
   uv: Uv;
   /** false => geometry only (server field texture=off). */
   texture: boolean;
+  texRes?: TexRes;
+  /** Direct3D-V3 sampling options. */
+  d3dSteps?: number;
+  d3dCfg?: number;
+  d3dMaxTokens?: number;
+  /** Pixal3D camera overrides. */
+  fov?: number;
+  meshScale?: number;
+  extendPixel?: number;
+  /** Gated native quad retopology + exact-UV atlas (trellis-retopo-atlas). */
+  retopo?: boolean;
+  retopoGrid?: Resolution;
+  retopoFirstFaces?: number;
+  retopoFinalFaces?: number;
+  retopoAtlas?: RetopoAtlas;
+  retopoNoWeldFill?: boolean;
+  retopoDualPbr?: boolean;
   /** Multi-view blend sharpness (server field blend_temp; only sent with extra views). */
   blendTempOverride?: number;
   /** Multi-view front axis (server field front_axis; only sent with extra views). */
@@ -35,11 +76,23 @@ export interface GenParams {
 }
 
 export const DEFAULT_PARAMS: GenParams = {
+  model: "trellis",
   resolution: 1024,
   seed: 42,
   bgRemoval: "auto",
   uv: "xatlas",
   texture: true,
+  texRes: "auto",
+  d3dSteps: 10,
+  d3dCfg: 7.0,
+  d3dMaxTokens: 20000,
+  retopo: false,
+  retopoGrid: 512,
+  retopoFirstFaces: 0,
+  retopoFinalFaces: 50000,
+  retopoAtlas: 4096,
+  retopoNoWeldFill: false,
+  retopoDualPbr: false,
 };
 
 /** Written by the installer, read by the Tauri shell + surfaced to the UI. */

@@ -143,6 +143,20 @@ body {
 }
 .ctl select:focus, .ctl input:focus { outline: none; border-color: var(--accent); }
 .ctl select option { background: var(--panel-2); color: var(--text); }
+.ctl-group { display: flex; flex-direction: column; gap: 8px; }
+.ctl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.ctl-check {
+  display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text);
+  cursor: pointer; user-select: none;
+}
+.ctl-check input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
+.ctl-hint { font-size: 11px; color: var(--warn); line-height: 1.35; }
+.file-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.file-row .tool-btn { flex: 0 0 auto; padding: 5px 8px; font-size: 12px; }
+.file-name {
+  flex: 1 1 auto; min-width: 0; font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 .primary {
   background: var(--accent); color: #fff; border: none; border-radius: 8px;

@@ -40,6 +40,67 @@ std::vector<float> cutout_to_chw01(const std::vector<unsigned char>& rgb, int sz
     return out;
 }
 
+std::vector<float> normalize_cutout_direct3d(const std::vector<unsigned char>& rgba, int sz, int S) {
+    const size_t pixels = (size_t)sz * sz;
+    const int ch = rgba.size() == pixels * 4 ? 4 : 3;
+    if (sz <= 0 || S <= 0 || rgba.size() != pixels * ch) return {};
+
+    // Tight crop to alpha > 0 foreground bbox (if foreground >= 0.1% of image).
+    int xmin = sz, ymin = sz, xmax = -1, ymax = -1;
+    size_t fg_cnt = 0;
+    if (ch == 4) {
+        for (int y = 0; y < sz; ++y)
+            for (int x = 0; x < sz; ++x) {
+                if (rgba[((size_t)y * sz + x) * 4 + 3] > 0) {
+                    ++fg_cnt;
+                    xmin = std::min(xmin, x); ymin = std::min(ymin, y);
+                    xmax = std::max(xmax, x); ymax = std::max(ymax, y);
+                }
+            }
+    }
+    if (ch != 4 || (double)fg_cnt / (double)pixels < 0.001 || xmax < xmin) {
+        xmin = 0; ymin = 0; xmax = sz - 1; ymax = sz - 1;
+    }
+    const int cw = xmax - xmin + 1;
+    const int ch_h = ymax - ymin + 1;
+    const int side = std::max(cw, ch_h);
+    const int left = (side - cw) / 2;
+    const int top  = (side - ch_h) / 2;
+
+    // Pad to square with white (255), composite premultiplied foreground over gray (127),
+    // and swap R<->B to match Direct3D-V3's prepare_image().
+    std::vector<unsigned char> sq((size_t)side * side * 3, 255);
+    for (int y = 0; y < ch_h; ++y) {
+        for (int x = 0; x < cw; ++x) {
+            const size_t src = ((size_t)(ymin + y) * sz + (xmin + x)) * ch;
+            const size_t dst = ((size_t)(top + y) * side + (left + x)) * 3;
+            float a = (ch == 4) ? (rgba[src + 3] / 255.0f) : 1.0f;
+            float bg = 127.0f * (1.0f - a);
+            // Input cutout RGB is already premultiplied by alpha.
+            float r = std::clamp(bg + (float)rgba[src + 0], 0.0f, 255.0f);
+            float g = std::clamp(bg + (float)rgba[src + 1], 0.0f, 255.0f);
+            float b = std::clamp(bg + (float)rgba[src + 2], 0.0f, 255.0f);
+            // BGR order
+            sq[dst + 0] = (unsigned char)b;
+            sq[dst + 1] = (unsigned char)g;
+            sq[dst + 2] = (unsigned char)r;
+        }
+    }
+
+    std::vector<unsigned char> rs((size_t)S * S * 3);
+    stbir_resize_uint8(sq.data(), side, side, 0, rs.data(), S, S, 0, 3);
+    const float mean[3] = { 0.485f, 0.456f, 0.406f };
+    const float stdv[3] = { 0.229f, 0.224f, 0.225f };
+    std::vector<float> out((size_t)3 * S * S);
+    for (int c = 0; c < 3; ++c)
+        for (int y = 0; y < S; ++y)
+            for (int x = 0; x < S; ++x) {
+                float v = rs[((size_t)y * S + x) * 3 + c] / 255.0f;
+                out[((size_t)c * S + y) * S + x] = (v - mean[c]) / stdv[c];
+            }
+    return out;
+}
+
 // alpha [W*H] (>0.8 = foreground) -> bbox crop (10% margin) + premultiplied square RGBA uint8.
 static std::vector<unsigned char> alpha_to_cutout(const unsigned char* rgba, int W, int H,
                                                   const std::vector<float>& alpha, int& sz) {

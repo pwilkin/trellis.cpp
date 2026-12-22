@@ -81,9 +81,12 @@ click → rotate the result.
 
 1. **Add an image** — drag-and-drop onto the drop zone, click to browse, or paste
    from the clipboard.
-2. **Set options** (optional) — resolution (512 light / 1024 cascade / 1536 high),
-   seed, background removal (auto / birefnet / threshold), and UV unwrap
-   (xatlas / box). Defaults match the CLI.
+2. **Set options** (optional) — model/mode (TRELLIS.2, Direct3D-V3, Pixal3D, or
+   Texture existing mesh), resolution (512 light / 1024 cascade / 1536 high),
+   texture on/off and PBR resolution, seed, background removal (auto / birefnet /
+   threshold), UV unwrap (xatlas / box), multi-view inputs (TRELLIS.2), Direct3D-V3
+   sampling/coarse-mesh options, Pixal3D camera fields, and Quad Retopology & Atlas
+   when `trellis-retopo-atlas` is available. Defaults match the CLI.
 3. **Generate 3D** — this takes a few minutes; a live stage line shows progress.
 4. **Inspect** — rotate and zoom in the interactive preview (Google's three.js-based
    `<model-viewer>`); **Reset view** re-frames the camera and **Save GLB…** exports
@@ -250,28 +253,70 @@ trellis-cli --refine-mesh rough.glb --view front.png:0 --view back.png:180 -o re
 ```
 
 `--refine-coords auto|encoder|voxel` picks the coordinate source. `encoder` runs the TRELLIS.2
-shape VAE encoder, as the reference refiner does, and needs `shape_enc.gguf`; `voxel` uses the
-mesh's own voxels. `auto` uses the encoder when the file is present. `shape_enc.gguf` is not in
-the published GGUF set; convert it with `TRELLIS_MODELS=<TRELLIS.2-4B> TRELLIS_GGUF_OUT=models
-python tools/convert.py shape_enc` from `ckpts/shape_enc_next_dc_f16c32_fp16.*` of
-`microsoft/TRELLIS.2-4B`. The result keeps the input's position and scale (turn this off with
-`--refine-restore-transform off`). See
+shape VAE encoder, as the reference refiner does, and needs `shape_enc.gguf` (published in
+[`ilintar/trellis2-gguf`](https://huggingface.co/ilintar/trellis2-gguf), or convert with
+`TRELLIS_MODELS=<TRELLIS.2-4B> TRELLIS_GGUF_OUT=models python tools/convert.py shape_enc`
+from `ckpts/shape_enc_next_dc_f16c32_fp16.*` of `microsoft/TRELLIS.2-4B`); `voxel` uses the
+mesh's own voxels. `auto` uses the encoder when the file is present. The result keeps the
+input's position and scale (turn this off with `--refine-restore-transform off`). See
 [`docs/spec/31-mesh-refine.md`](docs/spec/31-mesh-refine.md).
+
+### Direct3D-V3 and arbitrary-mesh texturing
+
+`--model direct3d` (alias `--direct3d`) runs [Direct3D-V3](https://huggingface.co/wushuang98/Direct3D-V3)'s
+latent-free sparse surface refiner (DINOv3 ViT-H/16+ conditioning + SparseDiT + PixelAttention
+decoder + sparse Marching Cubes at 512³, 1024³, or 1536³), then textures the resulting surface
+with TRELLIS.2's PBR pipeline (`shape_enc.gguf` + `tex_flow_*` + `tex_dec.gguf`) and the shared
+watertight postprocess (or `--retopo` for gated quad retopology). Pass `--no-texture` for clay
+geometry only.
+
+If `--coarse-mesh` is omitted, `trellis-cli` runs TRELLIS.2 Stage-1 (`res 512`) and remeshes it
+to produce the aligned coarse shell automatically. You can also texture any external mesh
+(`.glb`, `.gltf`, `.obj`, `.ply`) from a reference image with `--texture-mesh`:
+
+```bash
+# Single-image Direct3D-V3 (auto Stage-1 coarse mesh) + TRELLIS.2 PBR texture
+trellis-cli --model direct3d --res 512 -m models image.png out.glb
+
+# Direct3D-V3 refining an existing coarse mesh + optional quad retopology
+trellis-cli --model direct3d --res 1024 --coarse-mesh coarse.glb -m models image.png out.glb \
+            --tex-res 512 --retopo 512 0 50000
+
+# Clay geometry only (skip texturing)
+trellis-cli --model direct3d --res 512 --no-texture -m models image.png clay.glb
+
+# Texture any existing mesh with TRELLIS.2 PBR + watertight postprocess
+trellis-cli --texture-mesh mesh.glb -m models image.png textured.glb
+```
+
+Direct3D-V3 options: `--coarse-mesh PATH`, `--geom-image PATH` (separate geometry reference),
+`--d3d-steps N` (default 10), `--d3d-cfg F` (default 7.0), `--d3d-max-tokens N` (default 20000).
+Pre-built F16 GGUFs live at [`ilintar/direct3d-v3-gguf`](https://huggingface.co/ilintar/direct3d-v3-gguf)
+(drop `dinov3_vithplus.gguf` and `d3dv3_{512,1024,1536}.gguf` into the same `--models` directory,
+or convert them with `python tools/convert_direct3d.py`).
 
 ### trellis-server
 
 `trellis-server` keeps the process resident (no Vulkan re-init per request) and exposes:
 
 ```
-GET  /health     -> "ok"
-GET  /capabilities -> {"multiview":true} when the server understands multi-image requests
+GET  /health        -> "ok"
+GET  /capabilities  -> {"multiview":true,"models":{...},"retopo":bool} (detected from --models and build)
 POST /generate      multipart/form-data with an "image" file part; optional text
-                    fields "seed", "resolution" (512/1024/1536), "bg_removal"
-                    (threshold|birefnet), "faces" (QEM face target, >= 1000 or
-                    "auto"; 400 on an invalid value). Returns model/gltf-binary.
-                    Multi-view: repeat the "image" part and add "azimuths" (one per
-                    image, comma-separated; degrees or names) and optionally
-                    "elevations", "blend_temp", "front_axis", "yaw_offset".
+                    fields "model" (trellis|pixal3d|direct3d), "seed", "resolution"
+                    (512/1024/1536), "bg_removal" (auto|threshold|birefnet), "uv"
+                    (xatlas|box), "texture" (on|off), "tex_res" (auto|512|1024),
+                    "faces" (QEM face target, >= 1000 or "auto"), "atlas" (256..8192
+                    or "auto"), "normal_map" (on|off), "webp" (on|off), Direct3D-V3
+                    options ("d3d_steps", "d3d_cfg", "d3d_max_tokens") and optional
+                    file parts ("texture_mesh", "coarse_mesh", "geom_image"), Pixal3D
+                    camera ("fov", "mesh_scale", "extend_pixel"), and quad retopo
+                    ("retopo", "retopo_grid", "retopo_first_faces", "retopo_final_faces",
+                    "retopo_atlas", "retopo_no_weld_fill", "retopo_dual_pbr"). Returns
+                    model/gltf-binary.
+                    Multi-view (model=trellis): repeat the "image" part and add
+                    "azimuths" (one per image, comma-separated; degrees or names) and
+                    optionally "elevations", "blend_temp", "front_axis", "yaw_offset".
 POST /refine        a "mesh" part (GLB or OBJ) + one or more "image" parts and the
                     same fields, plus "refine_coords" (auto|encoder|voxel) and
                     "restore_transform" (on|off).
@@ -357,21 +402,25 @@ Every neural component is validated against PyTorch (the `trellis-test-*` binari
 
 ## Models
 
-**Pre-built GGUFs:** [`ilintar/trellis2-gguf`](https://huggingface.co/ilintar/trellis2-gguf) —
-download the full set and point `trellis-cli` / `trellis-server` (`--models DIR`) at that
-folder. Or convert your own from the source checkpoints below (see `docs/spec/` and
-`tools/` for the safetensors→GGUF conversion).
+**Pre-built GGUFs:** [`ilintar/trellis2-gguf`](https://huggingface.co/ilintar/trellis2-gguf)
+(TRELLIS.2 + `shape_enc.gguf`) and [`ilintar/direct3d-v3-gguf`](https://huggingface.co/ilintar/direct3d-v3-gguf)
+(Direct3D-V3) — download the files you need into one folder and point `trellis-cli` /
+`trellis-server` (`--models DIR`) at it. Or convert your own from the source checkpoints below
+(see `docs/spec/` and `tools/` for safetensors→GGUF conversion).
 
 | role | source | notes |
 |------|--------|-------|
 | SS flow DiT | `microsoft/TRELLIS.2-4B` `ss_flow_img_dit_1_3B_64` | 1.3B, bf16 |
 | Shape SLAT flow | `…/slat_flow_img2shape_dit_1_3B_{512,1024}` | 1.3B, bf16; `_1024` drives the cascade's HR pass |
 | Tex SLAT flow | `…/slat_flow_imgshape2tex_dit_1_3B_{512,1024}` | 1.3B, bf16; `_1024` drives the cascade's HR pass |
+| Shape encoder | `…/shape_enc_next_dc_f16c32` | FlexiDualGrid VAE encoder (`shape_enc.gguf`, for `--refine-mesh`, `--texture-mesh`, textured Direct3D-V3) |
 | Shape decoder | `…/shape_dec_next_dc_f16c32` | FlexiDualGrid VAE |
 | Tex decoder | `…/tex_dec_next_dc_f16c32` | Sparse U-Net VAE, 6-ch |
 | SS decoder | `microsoft/TRELLIS-image-large` `ss_dec_conv3d_16l8` | reused from v1 |
 | Image cond | `timm/vit_large_patch16_dinov3.lvd1689m` | ungated mirror of DINOv3 ViT-L (same weights) |
 | BG removal | `ZhengPeng7/BiRefNet` | ungated BiRefNet (RMBG-2.0 substitute) |
+| Direct3D-V3 cond | `timm/vit_huge_plus_patch16_dinov3.lvd1689m` | DINOv3 ViT-H/16+ (`dinov3_vithplus.gguf`, 4-layer concat) |
+| Direct3D-V3 DiT | `wushuang98/Direct3D-V3` `refiner_{512,1024,1536}` | latent-free sparse surface refiner (`d3dv3_{512,1024,1536}.gguf`) |
 
 The two helper models are HF-gated upstream; the ungated equivalents above avoid needing
 a token.

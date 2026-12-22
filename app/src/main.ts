@@ -1,11 +1,31 @@
 import "./ui.css";
-import { generate, health, waitForJob, type GenerateHooks, type GenerateResult, type JobStatus } from "./api";
+import {
+  capabilities,
+  generate,
+  health,
+  waitForJob,
+  type GenerateHooks,
+  type GenerateResult,
+  type JobStatus,
+} from "./api";
 import { loadConfig } from "./config";
 import { renderSettings } from "./settings";
 import { all, clear as clearStore, del as removeRecord, get as getRecord, isEphemeral, newId, put } from "./store";
 import { isTauri, listen, saveBytes, saveToOutputDir } from "./tauri";
 import { Viewer } from "./viewer";
-import { DEFAULT_PARAMS, MAX_VIEWS, type ExtraView, type FrontAxis, type GenParams, type GenRecord } from "./types";
+import {
+  DEFAULT_PARAMS,
+  MAX_VIEWS,
+  type ExtraView,
+  type FrontAxis,
+  type GenParams,
+  type GenRecord,
+  type ModelMode,
+  type Resolution,
+  type RetopoAtlas,
+  type ServerCapabilities,
+  type TexRes,
+} from "./types";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -37,6 +57,45 @@ const clearViewsBtn = $("clear-views");
 const mvAdv = $("mv-adv");
 const blendInput = $<HTMLInputElement>("ctl-blend");
 const frontSelect = $<HTMLSelectElement>("ctl-front");
+const modelSelect = $<HTMLSelectElement>("ctl-model");
+const modelHint = $("model-hint");
+const resLabel = $("ctl-res-label");
+const resSelect = $<HTMLSelectElement>("ctl-res");
+const texWrap = $("ctl-tex-wrap");
+const texSelect = $<HTMLSelectElement>("ctl-tex");
+const texOpts = $("tex-opts");
+const texResSelect = $<HTMLSelectElement>("ctl-tex-res");
+const targetMeshWrap = $("target-mesh-wrap");
+const targetMeshBtn = $<HTMLButtonElement>("target-mesh-btn");
+const targetMeshName = $("target-mesh-name");
+const targetMeshClear = $<HTMLButtonElement>("target-mesh-clear");
+const targetMeshInput = $<HTMLInputElement>("target-mesh-input");
+const d3dWrap = $<HTMLDetailsElement>("d3d-wrap");
+const coarseMeshBtn = $<HTMLButtonElement>("coarse-mesh-btn");
+const coarseMeshName = $("coarse-mesh-name");
+const coarseMeshClear = $<HTMLButtonElement>("coarse-mesh-clear");
+const coarseMeshInput = $<HTMLInputElement>("coarse-mesh-input");
+const geomImgBtn = $<HTMLButtonElement>("geom-img-btn");
+const geomImgName = $("geom-img-name");
+const geomImgClear = $<HTMLButtonElement>("geom-img-clear");
+const geomImgInput = $<HTMLInputElement>("geom-img-input");
+const d3dStepsInput = $<HTMLInputElement>("ctl-d3d-steps");
+const d3dCfgInput = $<HTMLInputElement>("ctl-d3d-cfg");
+const d3dMaxTokensInput = $<HTMLInputElement>("ctl-d3d-max-tokens");
+const pixal3dWrap = $<HTMLDetailsElement>("pixal3d-wrap");
+const fovInput = $<HTMLInputElement>("ctl-fov");
+const meshScaleInput = $<HTMLInputElement>("ctl-mesh-scale");
+const extendPixelInput = $<HTMLInputElement>("ctl-extend-pixel");
+const retopoSection = $<HTMLDetailsElement>("retopo-section");
+const retopoCheck = $<HTMLInputElement>("ctl-retopo");
+const retopoHint = $("retopo-hint");
+const retopoFields = $("retopo-fields");
+const retopoGridSelect = $<HTMLSelectElement>("ctl-retopo-grid");
+const retopoAtlasSelect = $<HTMLSelectElement>("ctl-retopo-atlas");
+const retopoFirstInput = $<HTMLInputElement>("ctl-retopo-first");
+const retopoFinalInput = $<HTMLInputElement>("ctl-retopo-final");
+const retopoNoWeldCheck = $<HTMLInputElement>("ctl-retopo-noweld");
+const retopoDualCheck = $<HTMLInputElement>("ctl-retopo-dual");
 
 // ---- state ----
 const viewer = new Viewer($("viewer-mount"));
@@ -59,18 +118,59 @@ let extraViews: ExtraView[] = [];
 let mainAz = 0;
 let mainEl = 0;
 let viewUrls: string[] = [];
+let targetMeshFile: File | null = null;
+let coarseMeshFile: File | null = null;
+let geomImageFile: File | null = null;
+let serverCaps: ServerCapabilities | null = null;
+
+function optPositiveNum(el: HTMLInputElement): number | undefined {
+  const v = parseFloat(el.value);
+  return isNaN(v) || v <= 0 ? undefined : v;
+}
+
+function optNonNegInt(el: HTMLInputElement): number | undefined {
+  if (!el.value.trim()) return undefined;
+  const v = parseInt(el.value, 10);
+  return isNaN(v) || v < 0 ? undefined : v;
+}
 
 // ---- controls -> params ----
 function readParams(): GenParams {
-  const res = parseInt(($("ctl-res") as HTMLSelectElement).value, 10);
+  const model = (modelSelect.value || "trellis") as ModelMode;
+  const res = parseInt(resSelect.value, 10);
   const seed = parseInt(($("ctl-seed") as HTMLInputElement).value, 10);
   const temperature = blendInput.valueAsNumber;
+  const texResRaw = texResSelect.value;
+  const texRes: TexRes = texResRaw === "512" ? 512 : texResRaw === "1024" ? 1024 : "auto";
+  const texture = model === "texture-mesh" ? true : texSelect.value !== "off";
+  const rGrid = parseInt(retopoGridSelect.value, 10);
+  const rAtlas = parseInt(retopoAtlasSelect.value, 10);
+  const rFirst = parseInt(retopoFirstInput.value, 10);
+  const rFinal = parseInt(retopoFinalInput.value, 10);
+  const d3dSteps = parseInt(d3dStepsInput.value, 10);
+  const d3dCfg = parseFloat(d3dCfgInput.value);
+  const d3dMaxTokens = parseInt(d3dMaxTokensInput.value, 10);
   return {
-    resolution: (res === 512 || res === 1536 ? res : 1024) as GenParams["resolution"],
+    model,
+    resolution: (res === 512 || res === 1536 ? res : 1024) as Resolution,
     seed: isNaN(seed) ? DEFAULT_PARAMS.seed : seed,
     bgRemoval: ($("ctl-bg") as HTMLSelectElement).value as GenParams["bgRemoval"],
     uv: ($("ctl-uv") as HTMLSelectElement).value as GenParams["uv"],
-    texture: ($("ctl-tex") as HTMLSelectElement).value !== "off",
+    texture,
+    texRes,
+    d3dSteps: isNaN(d3dSteps) || d3dSteps <= 0 ? DEFAULT_PARAMS.d3dSteps : d3dSteps,
+    d3dCfg: isNaN(d3dCfg) || d3dCfg < 0 ? DEFAULT_PARAMS.d3dCfg : d3dCfg,
+    d3dMaxTokens: isNaN(d3dMaxTokens) || d3dMaxTokens <= 0 ? DEFAULT_PARAMS.d3dMaxTokens : d3dMaxTokens,
+    fov: optPositiveNum(fovInput),
+    meshScale: optPositiveNum(meshScaleInput),
+    extendPixel: optNonNegInt(extendPixelInput),
+    retopo: texture && retopoCheck.checked,
+    retopoGrid: (rGrid === 1024 || rGrid === 1536 ? rGrid : 512) as Resolution,
+    retopoFirstFaces: isNaN(rFirst) || rFirst < 0 ? 0 : rFirst,
+    retopoFinalFaces: isNaN(rFinal) || rFinal <= 0 ? 50000 : rFinal,
+    retopoAtlas: (rAtlas === 1024 || rAtlas === 2048 ? rAtlas : 4096) as RetopoAtlas,
+    retopoNoWeldFill: retopoNoWeldCheck.checked,
+    retopoDualPbr: retopoDualCheck.checked,
     blendTempOverride: temperature > 0 ? temperature : undefined,
     frontAxisOverride: (frontSelect.value as FrontAxis | "") || undefined,
     mainAz,
@@ -79,16 +179,93 @@ function readParams(): GenParams {
 }
 
 function applyParams(p: GenRecord["params"]): void {
-  ($("ctl-res") as HTMLSelectElement).value = String(p.resolution);
+  modelSelect.value = p.model ?? "trellis";
+  resSelect.value = String(p.resolution);
   ($("ctl-seed") as HTMLInputElement).value = String(p.seed);
   ($("ctl-bg") as HTMLSelectElement).value = p.bgRemoval;
   ($("ctl-uv") as HTMLSelectElement).value = p.uv;
   // records saved before this option existed have no field: treat as textured
-  ($("ctl-tex") as HTMLSelectElement).value = p.texture === false ? "off" : "on";
+  texSelect.value = p.texture === false ? "off" : "on";
+  texResSelect.value = p.texRes ? String(p.texRes) : "auto";
+  d3dStepsInput.value = String(p.d3dSteps ?? DEFAULT_PARAMS.d3dSteps);
+  d3dCfgInput.value = String(p.d3dCfg ?? DEFAULT_PARAMS.d3dCfg);
+  d3dMaxTokensInput.value = String(p.d3dMaxTokens ?? DEFAULT_PARAMS.d3dMaxTokens);
+  fovInput.value = p.fov !== undefined ? String(p.fov) : "";
+  meshScaleInput.value = p.meshScale !== undefined ? String(p.meshScale) : "";
+  extendPixelInput.value = p.extendPixel !== undefined ? String(p.extendPixel) : "";
+  retopoCheck.checked = Boolean(p.retopo);
+  retopoGridSelect.value = String(p.retopoGrid ?? 512);
+  retopoFirstInput.value = String(p.retopoFirstFaces ?? 0);
+  retopoFinalInput.value = String(p.retopoFinalFaces ?? 50000);
+  retopoAtlasSelect.value = String(p.retopoAtlas ?? 4096);
+  retopoNoWeldCheck.checked = Boolean(p.retopoNoWeldFill);
+  retopoDualCheck.checked = Boolean(p.retopoDualPbr);
   blendInput.value = String(p.blendTempOverride ?? (p.blendTemp === 2 ? "" : p.blendTemp) ?? "");
   frontSelect.value = p.frontAxisOverride ?? (p.frontAxis === "-y" ? "" : p.frontAxis) ?? "";
   mainAz = p.mainAz ?? 0;
   mainEl = p.mainEl ?? 0;
+  syncModeUI();
+}
+
+function syncModeUI(): void {
+  const mode = (modelSelect.value || "trellis") as ModelMode;
+  const isTrellis = mode === "trellis";
+  const isD3D = mode === "direct3d";
+  const isPixal = mode === "pixal3d";
+  const isTexMesh = mode === "texture-mesh";
+  const textured = isTexMesh ? true : texSelect.value !== "off";
+
+  viewsEl.classList.toggle("hidden", !isTrellis);
+  mvAdv.classList.toggle("hidden", !isTrellis || extraViews.length === 0);
+  frontTag.classList.toggle("hidden", !isTrellis || extraViews.length === 0 || !inputImage);
+  targetMeshWrap.classList.toggle("hidden", !isTexMesh);
+  d3dWrap.classList.toggle("hidden", !isD3D);
+  pixal3dWrap.classList.toggle("hidden", !isPixal);
+  texWrap.classList.toggle("hidden", isTexMesh);
+  texOpts.classList.toggle("hidden", !textured);
+  retopoSection.classList.toggle("hidden", !textured);
+  resLabel.textContent = isTexMesh ? "Remesh resolution" : "Resolution";
+
+  const retopoAvailable = serverCaps?.retopo !== false;
+  retopoCheck.disabled = !textured || !retopoAvailable;
+  if (!retopoAvailable && retopoCheck.checked) retopoCheck.checked = false;
+  retopoFields.classList.toggle("hidden", !retopoCheck.checked || !textured);
+  if (!retopoAvailable && serverCaps) {
+    retopoHint.textContent = "Server built without native retopo (trellis-retopo-atlas not found).";
+    retopoHint.classList.remove("hidden");
+  } else {
+    retopoHint.classList.add("hidden");
+  }
+
+  let hint = "";
+  const m = serverCaps?.models;
+  if (m) {
+    const res = parseInt(resSelect.value, 10);
+    if (isD3D && !m.direct3d) {
+      hint = "Missing dinov3_vithplus.gguf or d3dv3_512.gguf in models directory.";
+    } else if (isD3D && res >= 1024 && !m.direct3d_1024) {
+      hint = "Missing d3dv3_1024.gguf for 1024 cascade (switch Resolution to 512).";
+    } else if (isD3D && res >= 1536 && !m.direct3d_1536) {
+      hint = "Missing d3dv3_1536.gguf for 1536 cascade (switch Resolution to 512 or 1024).";
+    } else if (isD3D && textured && !m.texture_mesh) {
+      hint = "Missing shape_enc.gguf or tex_* weights for textured Direct3D-V3 (or set Texture to off).";
+    } else if (isPixal && !m.pixal3d) {
+      hint = "Missing pixal3d_* flow weights in models directory.";
+    } else if (isTexMesh && !m.texture_mesh) {
+      hint = "Missing shape_enc.gguf or tex_flow/tex_dec weights in models directory.";
+    }
+  }
+  modelHint.textContent = hint;
+  modelHint.classList.toggle("hidden", !hint);
+
+  if (isTexMesh) {
+    generateBtn.textContent = "Texture Mesh";
+  } else if (isTrellis && extraViews.length > 0) {
+    generateBtn.textContent = `Generate 3D · ${extraViews.length + 1} views`;
+  } else {
+    generateBtn.textContent = "Generate 3D";
+  }
+  updateGenerateEnabled();
 }
 
 // ---- toasts ----
@@ -246,9 +423,8 @@ function renderViews(): void {
   const multi = extraViews.length > 0;
   updateFrontTag();
   clearViewsBtn.classList.toggle("hidden", !multi);
-  mvAdv.classList.toggle("hidden", !multi);
   addViewBtn.disabled = extraViews.length + 1 >= MAX_VIEWS;
-  generateBtn.textContent = multi ? `Generate 3D · ${extraViews.length + 1} views` : "Generate 3D";
+  syncModeUI();
 }
 
 addViewBtn.addEventListener("click", () => viewInput.click());
@@ -351,7 +527,9 @@ function fmtElapsed(ms: number): string {
 }
 
 function updateGenerateEnabled(): void {
-  generateBtn.disabled = !(serverOnline && inputImage && !generating);
+  const mode = (modelSelect.value || "trellis") as ModelMode;
+  const needMesh = mode === "texture-mesh" && !targetMeshFile;
+  generateBtn.disabled = !(serverOnline && inputImage && !needMesh && !generating);
 }
 
 function describeJob(s: JobStatus | null): string {
@@ -482,7 +660,16 @@ async function finishRecord(rec: GenRecord, glb: Blob): Promise<void> {
 async function doGenerate(): Promise<void> {
   if (!inputImage || generating) return;
   const params = readParams();
-  const views = extraViews.map((v) => ({ ...v }));
+  if (params.model === "texture-mesh" && !targetMeshFile) {
+    toast("Select a target mesh (.glb, .gltf, .obj, or .ply) to texture.", "err");
+    return;
+  }
+  const views = (params.model ?? "trellis") === "trellis" ? extraViews.map((v) => ({ ...v })) : [];
+  const extra = {
+    textureMesh: targetMeshFile,
+    coarseMesh: coarseMeshFile,
+    geomImage: geomImageFile,
+  };
   const rec: GenRecord = {
     id: newId(),
     ts: Date.now(),
@@ -493,7 +680,7 @@ async function doGenerate(): Promise<void> {
     glb: null,
     thumb: null,
   };
-  await runJob(rec, (signal, hooks) => generate(rec.input, params, views, signal, hooks));
+  await runJob(rec, (signal, hooks) => generate(rec.input, params, views, extra, signal, hooks));
 }
 
 /** Pick up jobs that were still running on the server when the page was closed. */
@@ -512,6 +699,58 @@ async function resumePending(): Promise<void> {
 
 generateBtn.addEventListener("click", doGenerate);
 cancelBtn.addEventListener("click", () => abort?.abort());
+
+modelSelect.addEventListener("change", syncModeUI);
+resSelect.addEventListener("change", syncModeUI);
+texSelect.addEventListener("change", syncModeUI);
+retopoCheck.addEventListener("change", syncModeUI);
+retopoDualCheck.addEventListener("change", () => {
+  if (retopoDualCheck.checked) texResSelect.value = "512";
+});
+
+targetMeshBtn.addEventListener("click", () => targetMeshInput.click());
+targetMeshInput.addEventListener("change", () => {
+  const f = targetMeshInput.files?.[0] ?? null;
+  targetMeshFile = f;
+  targetMeshName.textContent = f ? f.name : "None selected";
+  targetMeshClear.classList.toggle("hidden", !f);
+  updateGenerateEnabled();
+});
+targetMeshClear.addEventListener("click", () => {
+  targetMeshFile = null;
+  targetMeshInput.value = "";
+  targetMeshName.textContent = "None selected";
+  targetMeshClear.classList.add("hidden");
+  updateGenerateEnabled();
+});
+
+coarseMeshBtn.addEventListener("click", () => coarseMeshInput.click());
+coarseMeshInput.addEventListener("change", () => {
+  const f = coarseMeshInput.files?.[0] ?? null;
+  coarseMeshFile = f;
+  coarseMeshName.textContent = f ? f.name : "Auto (TRELLIS.2 Stage-1)";
+  coarseMeshClear.classList.toggle("hidden", !f);
+});
+coarseMeshClear.addEventListener("click", () => {
+  coarseMeshFile = null;
+  coarseMeshInput.value = "";
+  coarseMeshName.textContent = "Auto (TRELLIS.2 Stage-1)";
+  coarseMeshClear.classList.add("hidden");
+});
+
+geomImgBtn.addEventListener("click", () => geomImgInput.click());
+geomImgInput.addEventListener("change", () => {
+  const f = geomImgInput.files?.[0] ?? null;
+  geomImageFile = f;
+  geomImgName.textContent = f ? f.name : "Same as main image";
+  geomImgClear.classList.toggle("hidden", !f);
+});
+geomImgClear.addEventListener("click", () => {
+  geomImageFile = null;
+  geomImgInput.value = "";
+  geomImgName.textContent = "Same as main image";
+  geomImgClear.classList.add("hidden");
+});
 
 // ---- viewer tools ----
 function setViewerTools(on: boolean): void {
@@ -638,6 +877,11 @@ async function pollHealth(): Promise<void> {
   backendBadge.textContent = cfg.backend !== "unknown" ? cfg.backend : "—";
   const ok = await health();
   serverOnline = ok;
+  if (ok) {
+    serverCaps = await capabilities();
+  } else {
+    serverCaps = null;
+  }
   serverDot.className = "dot " + (ok ? "ok" : "err");
   serverLabel.textContent = ok ? "ready" : cfg.configured ? "offline" : "setup needed";
   const needSetup = !ok && !cfg.configured;
@@ -650,7 +894,7 @@ async function pollHealth(): Promise<void> {
     (setupBanner.querySelector("span") as HTMLElement).textContent =
       "Server is offline — it may still be loading, or check the models directory in settings.";
   }
-  updateGenerateEnabled();
+  syncModeUI();
 }
 
 // ---- server log -> progress (Tauri only) ----
@@ -662,6 +906,7 @@ listen<string>("server-log", (line) => {
 // ---- boot ----
 async function boot(): Promise<void> {
   setViewerTools(false);
+  syncModeUI();
   await refreshGallery();
   await pollHealth();
   window.setInterval(pollHealth, 4000);

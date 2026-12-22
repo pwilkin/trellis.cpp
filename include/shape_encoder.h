@@ -2,6 +2,7 @@
 // shape SLAT latent. Used by --refine-mesh --refine-coords encoder (docs/spec/31-mesh-refine.md).
 #pragma once
 #include <array>
+#include <cstdint>
 #include <vector>
 #include "mesh_voxelize.h"
 
@@ -12,6 +13,8 @@ struct ShapeLatent {
     std::vector<float> feats;                    // [32*N0] channel-major: the posterior mean, raw
                                                  //   (not normalised by SHAPE_MEAN/STD)
     std::vector<std::array<int,3>> coords;       // latent voxels @ grid/16, lexicographic (x,y,z)
+    std::vector<std::vector<uint8_t>> subs;      // 4 coarse-to-fine subdivision masks aligned to tex_decode order
+    std::vector<std::array<int,3>> fine_coords;  // fine voxels @ grid in exact tex_decode output order
     int grid = 0;                                // latent grid (dual-grid resolution / 16)
 };
 
