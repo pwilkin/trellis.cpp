@@ -13,6 +13,7 @@
 #include "mesh_io.h"
 #include "mesh_voxelize.h"
 #include "shape_encoder.h"
+#include "edit_region.h"
 #include "direct3d_geom.h"
 #include "direct3d_dit.h"
 #include "gguf.h"   // flow_model_resolution: read a flow's config without loading its weights
@@ -1005,7 +1006,11 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     const std::string& outglb = cfg.output;
     const std::string& M = cfg.models;
     const int gpu = cfg.gpu;
-    const bool cascade = cfg.cascade;   // 1024 cascade is the TRELLIS default; --res 512 forces the light path
+    // Localized edit (--edit-mesh): geometry at the light res-512 path, no cascade.
+    const bool edit = !cfg.edit_mesh.empty();
+    const bool cascade = cfg.cascade && !edit;   // 1024 cascade is the TRELLIS default; --res 512 forces the light path
+    std::vector<unsigned char> edit_pin_mask;    // shape-flow tokens held on the source's path (1) / regenerated (0)
+    std::vector<float>         edit_pin_x0;      // their clean (normalised) latents, [32 * N]
 
     // Views. resolve_views also rejects what this build cannot do (pixal3d + several views).
     std::vector<trellis::ViewSpec> views;
@@ -1117,6 +1122,51 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         }
         printf("[refine] %s: V=%d F=%d, %s coords, restore transform %s\n", cfg.refine_mesh.c_str(),
                refine_in.V(), refine_in.F(), refine_encoder ? "encoder" : "voxel", cfg.refine_restore ? "on" : "off");
+    }
+
+    // --edit-mesh: load the source up front too, so a bad file or region fails before any model loads
+    // (docs/spec/32-localized-edit.md).
+    trellis::EditBox edit_grid_box;
+    if (edit) {
+        std::string err;
+        if (!trellis::load_mesh(cfg.edit_mesh, refine_in, err)) { fprintf(stderr, "[trellis] %s\n", err.c_str()); return 1; }
+        if (refine_in.verts.size() < 9) { fprintf(stderr, "[trellis] --edit-mesh: empty mesh: %s\n", cfg.edit_mesh.c_str()); return 1; }
+        float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+        for (size_t i = 0; i + 2 < refine_in.verts.size(); i += 3)
+            for (int a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], refine_in.verts[i + a]); hi[a] = std::max(hi[a], refine_in.verts[i + a]); }
+        trellis::EditBox src_box;
+        if (!trellis::parse_edit_region(cfg.edit_region, lo, hi, src_box, err)) { fprintf(stderr, "[trellis] %s\n", err.c_str()); return 1; }
+        // The grid spans the union of the mesh and the region box, so an explicit box that reaches
+        // past the mesh (a taller hat, an extra part) has room to grow into. The box corners ride
+        // along as unused vertices for the normalisation and are dropped right after.
+        const size_t nreal = refine_in.verts.size();
+        for (int i = 0; i < 8; ++i) {
+            refine_in.verts.push_back((i & 1) ? src_box.hi[0] : src_box.lo[0]);
+            refine_in.verts.push_back((i & 2) ? src_box.hi[1] : src_box.lo[1]);
+            refine_in.verts.push_back((i & 4) ? src_box.hi[2] : src_box.lo[2]);
+        }
+        const bool norm_ok = trellis::normalize_mesh_trellis(refine_in, refine_norm);
+        refine_in.verts.resize(nreal);
+        if (!norm_ok) {
+            fprintf(stderr, "[trellis] --edit-mesh: degenerate mesh (empty or zero extent): %s\n", cfg.edit_mesh.c_str());
+            return 1;
+        }
+        edit_grid_box = trellis::edit_region_to_grid(src_box, refine_norm);
+        FILE* ef = fopen((M + "/shape_enc.gguf").c_str(), "rb");
+        if (!ef) {
+            fprintf(stderr, "[trellis] --edit-mesh needs %s/shape_enc.gguf (convert it with tools/convert.py shape_enc)\n", M.c_str());
+            return 1;
+        }
+        fclose(ef);
+        if (cfg.retopo && cfg.refine_restore) {
+            fprintf(stderr, "[trellis] --edit-mesh with --retopo cannot restore the input transform;"
+                            " pass --refine-restore-transform off\n");
+            return 1;
+        }
+        printf("[edit] %s: V=%d F=%d, region %s -> grid box [%.3f %.3f %.3f]..[%.3f %.3f %.3f], margin %.3f\n",
+               cfg.edit_mesh.c_str(), refine_in.V(), refine_in.F(), cfg.edit_region.c_str(),
+               edit_grid_box.lo[0], edit_grid_box.lo[1], edit_grid_box.lo[2],
+               edit_grid_box.hi[0], edit_grid_box.hi[1], edit_grid_box.hi[2], cfg.edit_margin);
     }
 
     // ---- [1/6] background removal, per view ----
@@ -1320,6 +1370,23 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     // Refine: the fine coords @R come from the input mesh; no sparse-structure or LR stage runs.
     vector<std::array<int,3>> refine_fine;
     const int refine_R = cascade ? cfg.hr_res : 512;
+    trellis::ShapeLatent edit_src;   // the source mesh encoded to a shape SLAT @res32 (--edit-mesh)
+    if (edit) {
+        printf("[3a] encode the source mesh @res512 (edit)\n");
+        const double te = now();
+        trellis::DualGrid dg = trellis::mesh_to_flexible_dual_grid(refine_in.verts.data(), refine_in.V(),
+                                                                   refine_in.faces.data(), refine_in.F(),
+                                                                   512, /*coords_only=*/false);
+        std::vector<float>().swap(refine_in.verts);
+        std::vector<int32_t>().swap(refine_in.faces);
+        if (dg.coords.empty()) { fprintf(stderr, "--edit-mesh: the mesh voxelized to nothing\n"); return 1; }
+        { trellis::Model em = trellis::Model::load(M + "/shape_enc.gguf", gpu);
+          try { edit_src = trellis::shape_encode(em, dg); } catch (...) { em.free(); throw; }
+          em.free(); }
+        printf("      %d dual-grid voxels -> %d latent voxels @res%d (%.1fs)\n",
+               (int)dg.coords.size(), (int)edit_src.coords.size(), edit_src.grid, now() - te);
+        if (edit_src.grid != 32 || edit_src.coords.empty()) { fprintf(stderr, "--edit-mesh: unexpected encoder output\n"); return 1; }
+    }
     if (refine) {
         printf("[3/6] voxelize the input mesh @res%d (sparse-structure flow skipped)\n", refine_R);
         const double tv = now();
@@ -1363,6 +1430,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
         trellis::SamplerParams sp; sp.steps=(cfg.steps>0?cfg.steps:12); sp.guidance_strength=cfg.gss; sp.guidance_rescale=0.7f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=5.0f;
         vector<float> ss_x0;
+        vector<unsigned char> ss_pin;
         if (!cfg.ss_control.empty()) {
             ss_x0.resize(8*4096);
             FILE* cf = fopen(cfg.ss_control.c_str(), "rb");
@@ -1372,10 +1440,21 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                 return 1;
             }
             fclose(cf);
-            const float s = cfg.ss_control_strength;   // validated to [0, 1] by the parser
-            sp.x0 = ss_x0.data();
-            sp.start_u = s;
-            printf("      shape guide: control latent %s, strength %.2f\n", cfg.ss_control.c_str(), s);
+            if (edit) {
+                // The source's sparse-structure latent: tokens outside the region stay on its path,
+                // the region is regenerated from noise (no SDEdit start -- the pin is the control).
+                const vector<unsigned char> free_cells = trellis::edit_dense_free_mask(16, edit_grid_box, cfg.edit_margin);
+                ss_pin.resize(4096);
+                size_t n_pinned = 0;
+                for (size_t k = 0; k < 4096; ++k) { ss_pin[k] = free_cells[k] ? 0 : 1; n_pinned += ss_pin[k]; }
+                sp.pin_mask = ss_pin.data(); sp.pin_x0 = ss_x0.data(); sp.pin_tokens = 4096;
+                printf("      edit: %zu of 4096 sparse-structure tokens pinned to %s\n", n_pinned, cfg.ss_control.c_str());
+            } else {
+                const float s = cfg.ss_control_strength;   // validated to [0, 1] by the parser
+                sp.x0 = ss_x0.data();
+                sp.start_u = s;
+                printf("      shape guide: control latent %s, strength %.2f\n", cfg.ss_control.c_str(), s);
+            }
         }
         vector<float> z;
         if (mv_on(1)) {
@@ -1400,6 +1479,24 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         trellis::g_backend = saved_backend;
         vector<float> logits = trellis::ss_decode(d, zdec); d.free();
         coords = trellis::ss_coords(logits, 64, 32);
+    }
+    if (edit) {
+        // Keep the source's voxels outside the region exactly; take the regenerated ones inside it.
+        const size_t generated = coords.size();
+        trellis::EditStructure es = trellis::merge_edit_structure(edit_src.coords, coords, 32, edit_grid_box, cfg.edit_margin);
+        coords = es.coords;
+        edit_pin_mask.assign(coords.size(), 0);
+        edit_pin_x0.assign((size_t)32 * coords.size(), 0.0f);
+        size_t kept = 0;
+        for (size_t i = 0; i < coords.size(); ++i) {
+            const int si = es.source_index[i];
+            if (si < 0) continue;
+            edit_pin_mask[i] = 1; ++kept;
+            for (int c = 0; c < 32; ++c)
+                edit_pin_x0[(size_t)c + 32 * i] = (edit_src.feats[(size_t)c + 32 * (size_t)si] - SHAPE_MEAN[c]) / SHAPE_STD[c];
+        }
+        printf("      edit structure: %zu voxels = %zu kept from the source + %zu regenerated in the region (generated total %zu)\n",
+               coords.size(), kept, coords.size() - kept, generated);
     }
     if (cfg.voxply) { FILE*f=fopen("out/myvox.ply","wb"); fprintf(f,"ply\nformat binary_little_endian 1.0\nelement vertex %zu\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n",coords.size()); for(auto&c:coords){float p[3]={(c[0]+0.5f)/32-0.5f,(c[1]+0.5f)/32-0.5f,(c[2]+0.5f)/32-0.5f}; fwrite(p,4,3,f);} fclose(f); }
     printf("      active voxels @res32 = %d\n", (int)coords.size());
@@ -1436,6 +1533,11 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
         trellis::SamplerParams sp; sp.steps=(cfg.steps>0?cfg.steps:12); sp.guidance_strength=cfg.gsh; sp.guidance_rescale=0.5f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=3.0f;
         vector<float> sn;
+        if (!edit_pin_mask.empty() && (int)edit_pin_mask.size() == n) {
+            sp.pin_mask = edit_pin_mask.data(); sp.pin_x0 = edit_pin_x0.data(); sp.pin_tokens = n;
+            size_t kept = 0; for (unsigned char b : edit_pin_mask) kept += b;
+            printf("      edit: %zu of %d shape tokens pinned to the source latent\n", kept, n);
+        }
         if (mv_on(2)) {
             const int rr = blend.ref_norm() ? (ref_res > 0 ? ref_res : flow_model_resolution(path)) : 0;
             const vector<float> w = trellis::view_weights_sparse(cds, grid_res, views, blend, rr);
@@ -1704,7 +1806,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
                                 dual_pbr6.empty() ? nullptr : &so.coords,
                                 dual_pbr6.empty() ? nullptr : &dual_pbr6,
                                 so.res, dual_pbr_path, colors, cfg, pix,
-                                (refine && cfg.refine_restore) ? &refine_norm : nullptr,
+                                ((refine || edit) && cfg.refine_restore) ? &refine_norm : nullptr,
                                 retopo_driver, retopo_run, run_seed, t0,
                                 /*allow_untextured_fallback=*/true);
 }

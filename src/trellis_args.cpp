@@ -131,6 +131,18 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
         error = "--model direct3d and --texture-mesh use single-image conditioning and cannot be combined with --view or --refine-mesh";
         return false;
     }
+    if (!p.edit_mesh.empty() || !p.edit_region.empty()) {
+        if (p.edit_mesh.empty() || p.edit_region.empty()) {
+            error = "--edit-mesh and --edit-region go together";
+            return false;
+        }
+        if (v.size() != 1 || !p.refine_mesh.empty() || !p.texture_mesh.empty() ||
+            p.family != ModelFamily::Trellis || p.direct3d) {
+            error = "--edit-mesh works with --model trellis and a single image; it cannot be combined with"
+                    " --view, --refine-mesh, --texture-mesh, --model pixal3d or --model direct3d";
+            return false;
+        }
+    }
     out = std::move(v);
     return true;
 }
@@ -180,6 +192,12 @@ void print_usage(const char* argv0, bool server) {
         "      --refine-restore-transform on|off\n"
         "                          map the refined mesh back to the input's position and scale\n"
         "                          (default on)\n"
+        "      --edit-mesh PATH    localized edit: keep this mesh (.glb/.gltf/.obj) outside --edit-region\n"
+        "                          and regenerate only the region from the image (the source's shape\n"
+        "                          latents are pinned; needs shape_enc.gguf and --res 512)\n"
+        "      --edit-region SPEC  minx,miny,minz,maxx,maxy,maxz in the mesh's coordinates, or\n"
+        "                          top|bottom|left|right|front|back[:fraction] (Y up, front = -Z)\n"
+        "      --edit-margin F     grow the regenerated region by this fraction of the object (0..0.5)\n"
         "      --copyright TEXT    glTF asset.copyright metadata\n"
         "  -m, --models DIR        GGUF model directory\n"
         "      --model FAMILY      trellis (default) | pixal3d | direct3d — which model family\n"
@@ -333,6 +351,18 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
                                                   std::string error;
                                                   if (!parse_mv_stages(v, p.mv_stages, error)) { fprintf(stderr, "[trellis] %s\n", error.c_str()); return false; } }
         else if (a == "--refine-mesh")          { const char* v = need(a.c_str()); if (!v) return false; p.refine_mesh = v; }
+        else if (a == "--edit-mesh")            { const char* v = need(a.c_str()); if (!v) return false; p.edit_mesh = v; }
+        else if (a == "--edit-region")          { const char* v = need(a.c_str()); if (!v) return false; p.edit_region = v; }
+        else if (a == "--edit-margin")          {
+            const char* v = need(a.c_str()); if (!v) return false;
+            char* end = nullptr; errno = 0;
+            const float m = std::strtof(v, &end);
+            if (end == v || *end || errno == ERANGE || !std::isfinite(m) || m < 0.0f || m > 0.5f) {
+                fprintf(stderr, "[trellis] --edit-margin must be a number in [0, 0.5]\n");
+                return false;
+            }
+            p.edit_margin = m;
+        }
         else if (a == "--refine-coords")        { const char* v = need(a.c_str()); if (!v) return false;
                                                   if      (std::strcmp(v, "auto") == 0)    p.refine_coords = -1;
                                                   else if (std::strcmp(v, "voxel") == 0)   p.refine_coords = 0;

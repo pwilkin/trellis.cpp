@@ -252,7 +252,7 @@ using StepVelocity = std::function<void(const std::vector<float>& sample, float 
                                         std::vector<float>& pred, int& n_fwd)>;
 static std::vector<float> euler_loop(std::vector<float> sample, const SamplerParams& sp,
                                      std::vector<std::vector<float>>* trace, int n_views,
-                                     const StepVelocity& velocity) {
+                                     const StepVelocity& velocity, size_t n_tokens = 0) {
     const size_t Nst = sample.size();
     std::vector<float> ts(sp.steps + 1);
     for (int i = 0; i <= sp.steps; ++i) {
@@ -285,6 +285,22 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
                tty ? "\r" : "", bar, done, sp.steps, el, eta, tty ? "" : "\n");
         fflush(stdout);
     };
+    // Localized edit: pinned tokens live on the forward path of pin_x0 through the starting noise.
+    const bool pinned = sp.pin_mask && sp.pin_x0 && n_tokens > 0 && Nst % n_tokens == 0;
+    if ((sp.pin_mask || sp.pin_x0) && !pinned)
+        throw std::runtime_error("sampler pin needs pin_mask, pin_x0 and a token count that divides the sample");
+    const size_t pin_N = pinned ? n_tokens : 0, pin_C = pinned ? Nst / n_tokens : 0;
+    const std::vector<float> pin_eps = pinned ? sample : std::vector<float>();   // the noise the run started from
+    auto place_pinned = [&](float tt) {
+        if (!pinned) return;
+        for (size_t n = 0; n < pin_N; ++n) {
+            if (!sp.pin_mask[n]) continue;
+            for (size_t c = 0; c < pin_C; ++c) {
+                const size_t k = n * pin_C + c;
+                sample[k] = tt * pin_eps[k] + (1.0f - tt) * sp.pin_x0[k];
+            }
+        }
+    };
     int i0 = 0;
     float tstart = ts[0];
     if (sp.x0 && sp.start_u > 0.0f) {
@@ -298,6 +314,7 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
         for (size_t k = 0; k < Nst; ++k) sample[k] = t0 * sample[k] + (1.0f - t0) * sp.x0[k];
         printf("      [flow] control start: u=%.3f t0=%.3f (step %d/%d)\n", sp.start_u, t0, i0, sp.steps);
     }
+    place_pinned(tstart);
     progress(i0);
     for (int i = i0; i < sp.steps; ++i) {
         const float t = (i == i0) ? std::min(tstart, ts[i]) : ts[i], tprev = ts[i + 1];
@@ -307,6 +324,7 @@ static std::vector<float> euler_loop(std::vector<float> sample, const SamplerPar
         // whole latent on the next attention). A no-op when everything is finite.
         if (!no_fix) for (size_t k = 0; k < Nst; ++k) if (!std::isfinite(pred[k])) pred[k] = 0.0f;
         for (size_t k = 0; k < Nst; ++k) sample[k] -= (t - tprev) * pred[k];
+        place_pinned(tprev);
         progress(i + 1);
         if (dbg_step) { size_t pb, sb; double pm, sm2; fstats(pred, pb, pm); fstats(sample, sb, sm2);
             if (tty) printf("\n");
@@ -327,7 +345,7 @@ std::vector<float> sample_flow(const FlowFwd& fwd, std::vector<float> sample,
     return euler_loop(std::move(sample), sp, trace, 1,
         [&](const std::vector<float>& x, float t, float gs, std::vector<float>& pred, int& n_fwd) {
             guided_velocity(fwd, x, t, gs, cond, neg_cond, sp, nullptr, pred, nullptr, n_fwd);
-        });
+        }, (size_t)sp.pin_tokens);
 }
 
 std::vector<float> sample_flow_mv(const FlowFwd& fwd, std::vector<float> sample,
@@ -364,7 +382,7 @@ std::vector<float> sample_flow_mv(const FlowFwd& fwd, std::vector<float> sample,
                     for (size_t c = 0; c < C; ++c) a[c] += p[c] * wn;
                 }
             }
-        });
+        }, N);
 }
 
 } // namespace trellis

@@ -31,6 +31,16 @@ struct SamplerParams {
     // (rounding to whole steps made 0.05..0.35 all start from the same place).
     float        start_u    = 0.0f;
     const float* x0         = nullptr;   // same layout/size as the noise sample
+    // Localized edit (docs/spec/32-localized-edit.md): tokens with pin_mask[token] != 0 are held on
+    // the FORWARD path of a known clean latent, x_t = t*eps + (1-t)*pin_x0, where eps is the noise
+    // the sampler started from. They are re-placed on that path after every Euler step, so at
+    // t = 0 they equal pin_x0 exactly and only the free tokens are regenerated -- while the whole
+    // sequence still attends globally, so the new part blends with the kept one (RePaint-style
+    // latent replacement, the "cached unedited region" of VoxHammer without the inversion).
+    // pin_x0 has the same layout/size as the sample ([C, N], channel fastest); pin_mask has N entries.
+    const unsigned char* pin_mask = nullptr;
+    const float*         pin_x0   = nullptr;
+    int                  pin_tokens = 0;   // N, the token count pin_mask is indexed by
 };
 
 // One branch of the classifier-free guidance pair. `cond` is the cross-attention context that

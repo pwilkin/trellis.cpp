@@ -105,6 +105,7 @@ add_library(trellis_core STATIC
   src/sparse.cpp
   src/shape_decoder.cpp
   src/shape_encoder.cpp
+  src/edit_region.cpp
   src/direct3d_geom.cpp
   src/direct3d_dit.cpp
   src/dual_grid.cpp
@@ -394,6 +395,10 @@ if(TARGET ggml-cuda)
   target_link_libraries(trellis-test-fa-bf16-range PRIVATE trellis_core)
   set_target_properties(trellis-test-fa-bf16-range PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 endif()
+
+add_executable(trellis-test-edit src/test_edit.cpp)
+target_link_libraries(trellis-test-edit PRIVATE trellis_core)
+set_target_properties(trellis-test-edit PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
 add_executable(trellis-test-ss-sample src/test_ss_sample.cpp)
 target_link_libraries(trellis-test-ss-sample PRIVATE trellis_core)

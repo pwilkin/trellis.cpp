@@ -244,6 +244,10 @@ and the test results.
 
 ### Mesh refinement
 
+`--edit-mesh in.glb|in.obj --edit-region top:0.25` changes only one part of an existing mesh from an
+image: the voxels and shape latents outside the region stay pinned to the source, the region is
+regenerated. Geometry only, `--res 512`; needs `shape_enc.gguf`. See `docs/spec/32-localized-edit.md`.
+
 `--refine-mesh in.glb|in.obj` re-generates an existing mesh from one or more views. The mesh's
 voxels fix the shape SLAT's coordinates; the shape and texture are re-sampled, blended over the
 views. The sparse-structure and LR stages are skipped.

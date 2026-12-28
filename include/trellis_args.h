@@ -144,6 +144,11 @@ struct TrellisParams {
     int         refine_coords  = -1; // --refine-coords auto|encoder|voxel (-1 auto, 0 voxel, 1 encoder)
     bool        refine_restore = true;  // --refine-restore-transform on|off
 
+    // ---- localized edit (--edit-mesh, docs/spec/32-localized-edit.md) ----
+    std::string edit_mesh;           // --edit-mesh in.glb|in.obj: the mesh to edit (kept outside the region)
+    std::string edit_region;         // --edit-region SPEC: where it changes (box or side[:fraction])
+    float       edit_margin = 0.0f;  // --edit-margin F: grow the free region (fraction of the object, 0..0.5)
+
     // ---- arbitrary mesh PBR texturing (--texture-mesh) ----
     std::string texture_mesh;        // input mesh (.glb/.gltf/.obj/.ply) to texture with TRELLIS.2
 
