@@ -53,8 +53,9 @@
 #include <cstring>
 #include "edit_material.h"
 #include "edit_splice.h"
-#include "retopo_process.h"
+// Load Winsock 2 before retopo_process.h pulls in windows.h and legacy Winsock.
 #include "httplib.h"
+#include "retopo_process.h"
 
 #include <atomic>
 #include <chrono>

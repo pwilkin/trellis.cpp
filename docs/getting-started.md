@@ -6,7 +6,7 @@ interactive 3D viewer. This guide gets a brand-new machine from zero to a
 generated `.glb`.
 
 For a source build, browser setup and a first print without weights, see the
-[0.9.0 install guide](https://pwilkin.github.io/trellis.cpp/install.html).
+[0.9.1 install guide](https://pwilkin.github.io/trellis.cpp/install.html).
 The desktop commands below follow the latest published binary release.
 
 ## One-command install

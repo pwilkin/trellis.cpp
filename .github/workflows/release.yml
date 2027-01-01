@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to attach binaries to (e.g. v0.9.0)"
+        description: "Release tag to attach binaries to (e.g. v0.9.1)"
         required: true
-        default: "v0.9.0"
+        default: "v0.9.1"
       verify_windows_retopo:
         description: "Build and smoke-test optional Windows retopology without uploading assets"
         type: boolean

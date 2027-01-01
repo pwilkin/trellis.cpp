@@ -1,10 +1,12 @@
-# trellis.cpp 0.9.0
+# trellis.cpp 0.9.1
 
 [Feature gallery](https://pwilkin.github.io/trellis.cpp/) · [Install](https://pwilkin.github.io/trellis.cpp/install.html) · [CLI reference](https://pwilkin.github.io/trellis.cpp/cli.html) · [Server API](https://pwilkin.github.io/trellis.cpp/server.html)
 
 Turn images into textured 3D models locally. Run the native GGML pipeline in
 Trellis Studio, from a shell or through the HTTP server. The C++ runtime needs
 no Python. Start with one image or combine up to twelve views of an object.
+
+**0.9.1** fixes a Winsock header conflict that blocked Windows server builds in 0.9.0.
 
 **New in 0.9.0** — [Edit a region](#edit-a-region-of-an-existing-mesh) with a
 brush, box or preset. Keep the original topology, splice in a replacement or
