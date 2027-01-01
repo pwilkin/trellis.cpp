@@ -6,11 +6,26 @@
 
 namespace trellis {
 
+struct EditMaterial;
+
+// Only populated for --edit-preserve. Keep the original buffers, including compressed images.
+struct EditableGlb {
+    std::string json;
+    std::vector<uint8_t> bin;
+    std::vector<float> positions;
+    size_t position_offset = 0, normal_offset = 0;
+    bool has_normals = false;
+    size_t bounds_start[2] = {}, bounds_length[2] = {};
+};
+void write_edited_glb(const std::string& path, EditableGlb& original,
+                      std::vector<float> positions, const std::vector<int32_t>& faces);
+
 // Loads every triangle primitive of every node (world transforms applied) of a .glb / .gltf,
 // or the v/f records of an .obj (fan-triangulated polygons, negative indices), merged into one
 // mesh. The format is detected by the "glTF" magic, else by extension. Returns false with
 // `err` on any failure; never throws on malformed input.
-bool load_mesh(const std::string& path, Mesh& out, std::string& err);
+bool load_mesh(const std::string& path, Mesh& out, std::string& err, EditableGlb* original = nullptr,
+               EditMaterial* material = nullptr, bool embedded_only = false);
 
 // The transform normalize_mesh_trellis applied: v_norm = R * (v - center) * scale, where R maps
 // glTF (x, y, z) to the latent grid's (x, -z, y).

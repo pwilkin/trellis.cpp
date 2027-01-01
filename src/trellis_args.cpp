@@ -131,6 +131,42 @@ bool resolve_views(const TrellisParams& p, std::vector<ViewSpec>& out, std::stri
         error = "--model direct3d and --texture-mesh use single-image conditioning and cannot be combined with --view or --refine-mesh";
         return false;
     }
+    if (p.has_edit_options()) {
+        if (p.edit_mesh.empty() || (p.edit_region.empty() == p.edit_mask.empty())) {
+            error = "Give --edit-mesh and exactly one of --edit-region or --edit-mask";
+            return false;
+        }
+        if (p.family != ModelFamily::Trellis || p.direct3d || !p.texture_mesh.empty() ||
+            !p.refine_mesh.empty() || !p.coarse_mesh.empty() || p.retopo || p.bg_only ||
+            !p.dump_post.empty() || !p.refine_restore ||
+            (p.hr_res != 512 && p.hr_res != 1024 && p.hr_res != 1536) || p.cascade != (p.hr_res > 512)) {
+            error = "--edit-mesh requires --model trellis --res 512|1024|1536 and standalone GLB output "
+                    "(no refine, texture-mesh, retopo, bg-only or dump-post)";
+            return false;
+        }
+        if (p.edit_splice && (p.edit_preserve || !p.texture || p.normal_map || p.webp==1)) {
+            error = "--edit-splice needs textured regeneration without --edit-preserve, WebP or normal maps";
+            return false;
+        }
+        if (p.edit_local_texture && (p.edit_preserve || !p.texture)) {
+            error = "--edit-local-texture requires textured regeneration. Omit --edit-preserve and --no-texture";
+            return false;
+        }
+        if (p.edit_source_image.empty() && (!p.edit_source_ss.empty() || p.edit_no_kv)) {
+            error = "--edit-source-ss and --edit-no-kv require --edit-source-image";
+            return false;
+        }
+        if (p.edit_blend != -1.f && !(p.edit_blend >= 0 && p.edit_blend <= 0.5f)) {
+            error = "--edit-blend must be between 0 and 0.5";
+            return false;
+        }
+        if (p.edit_preserve && (!p.texture || p.faces >= 0 || p.decim >= 0 || p.normal_map ||
+                                p.band > 0 || p.tex > 0 || p.tex_res > 0 || p.webp >= 0 || !p.copyright.empty())) {
+            error = "--edit-preserve keeps the input GLB material, metadata and topology. "
+                    "Omit texture, copyright and decimation options";
+            return false;
+        }
+    }
     out = std::move(v);
     return true;
 }
@@ -148,6 +184,7 @@ void print_usage(const char* argv0, bool server) {
             argv0);
     } else {
         fprintf(stderr,
+            "Print an existing mesh with trellis-cli print --help\n"
             "usage: %s <image.png> <out.glb> [options]\n"
             "   or: %s --image <image.png> --output <out.glb> [options]\n",
             argv0, argv0);
@@ -172,6 +209,21 @@ void print_usage(const char* argv0, bool server) {
         "      --yaw-offset DEG    added to every view's azimuth (default 0)\n"
         "      --mv-stages LIST    stages that blend views: ss,shape,tex | all | none (default all;\n"
         "                          the others use the first view only)\n"
+        "      --edit-mesh PATH    edit a mesh from the target image(s) (needs shape_enc)\n"
+        "      --edit-region SPEC  top|bottom|left|right|front|back[:fraction] (default 0.3) or\n"
+        "                          xmin,ymin,zmin,xmax,ymax,zmax in source axes (Y up, front +Z)\n"
+        "      --edit-mask PATH    painted 96^3 byte mask from Studio instead of --edit-region\n"
+        "      --edit-blend F      soften the boundary inside the selection (fraction of longest\n"
+        "                          side, 0 to 0.5, 0 = hard cut)\n"
+        "      --edit-source-image PATH  invert source shape and reuse self-attention\n"
+        "      --edit-source-ss PATH     also invert structure (tools/encode_edit_source.py)\n"
+        "      --edit-local-texture  transfer source GLB color, metallic and roughness outside\n"
+        "                            the edit and blend across --edit-blend (GLB only)\n"
+        "      --edit-splice       replace only selected triangles and join to the original GLB\n"
+        "                          (repairs the new part, transfers material, needs a compatible rim)\n"
+        "      --edit-no-kv        keep inversion but disable attention reuse\n"
+        "      --edit-preserve     deform a static GLB on its original topology, keeping\n"
+        "                          UVs and materials. Otherwise regenerate the surface.\n"
         "      --refine-mesh PATH  re-generate an existing mesh (.glb/.gltf/.obj) from the view(s):\n"
         "                          its voxels fix the shape SLAT coordinates; the sparse-structure\n"
         "                          and LR stages are skipped\n"
@@ -227,13 +279,13 @@ void print_usage(const char* argv0, bool server) {
         "  -v, --verbose           per-stage timings, graph node counts, and a heartbeat\n"
         "                          while a backend compute is running (TRELLIS_VERBOSE=1;\n"
         "                          =2 also dumps the per-op histogram of each graph)\n"
-        "  -s, --seed N            RNG seed                     (default 42)\n"
+        "  -s, --seed N            RNG seed                     (default 0, random)\n"
         "      --steps N           flow sampler steps (default 12). Lower is faster and\n"
         "                          rougher; useful for backend bring-up, where a CPU and\n"
         "                          an NPU run at the same N stay directly comparable.\n"
         "      --res 512|1024|1536 geometry resolution\n"
         "      --max-tokens N      HR token budget              (default 49152)\n"
-        "      --bg-removal MODE   threshold | birefnet   (default: auto -- a pre-matted\n"
+        "      --bg-removal MODE   auto | threshold | birefnet   (default: auto -- a pre-matted\n"
         "                          image keeps its alpha; otherwise BiRefNet when its model\n"
         "                          is present. The plain threshold matte cuts out specular\n"
         "                          highlights, which the flow then turns into holes.)\n"
@@ -249,11 +301,11 @@ void print_usage(const char* argv0, bool server) {
         "                          UV unwrap; e.g. 50000 for a game prop\n"
         "      --decim GRID        legacy cluster-grid decimation instead of QEM\n"
         "                          (0 = keep the full-res mesh); not combinable with --faces\n"
-        "      --atlas PX          UV atlas size, 256..8192 (default 2048 @1024 / 1024 @512)\n"
+        "      --atlas PX          UV atlas size (alias --tex), 256..8192 (default 2048 @1024 / 1024 @512)\n"
         "      --tex-res N         texture PBR resolution 512/1024 (default: auto — drops\n"
         "                          a dense res-1024 decode to a clean res-512 PBR volume)\n"
         "      --webp on|off       encode GLB textures as WebP (default: on when built with\n"
-        "                          WebP support; off = PNG)\n"
+        "                          WebP support, off for --edit-local-texture). Off uses PNG.\n"
         "      --normal-map on|off bake a tangent-space normal map from the dense remeshed\n"
         "                          shell onto the decimated mesh (3rd GLB texture; default off)\n"
         "      --dump-bg           also write the background-removal cutout as <out>_cutout.png\n"
@@ -261,7 +313,7 @@ void print_usage(const char* argv0, bool server) {
         "                          exit (skips remesh/decimate/UV/bake/GLB) -- for external\n"
         "                          post-processing pipelines\n"
         "      --bg-only           background removal only: write the cutout and skip the rest\n"
-        "      --retopo GRID FIRST_FACES FINAL_FACES  native quad export (Linux, retopo build)\n"
+        "      --retopo GRID FIRST_FACES FINAL_FACES  native quad export (retopo build)\n"
         "      --retopo-atlas PX   quad atlas size: 1024, 2048, 4096 (default 4096)\n"
         "      --retopo-no-weld-fill  skip initial weld/fill before tetra remesh\n"
         "      --retopo-dual-pbr  decode 1024 PBR for quad export with 512 primary PBR\n"
@@ -271,7 +323,6 @@ void print_usage(const char* argv0, bool server) {
         "      --fa-f32            use BF16 K/V + F32 accumulation (HTP opt-out)\n"
         "      --no-fa             disable FlashAttention\n"
         "      --require-gpu       refuse CPU fallback\n"
-        "      --threads N         CPU backend threads      (default all cores)\n"
         "      --gss F  --gsh F    guidance strengths\n"
         "      --host H  --port P  trellis-server bind address\n"
         "      --voxply            also dump the voxel point cloud as .ply\n"
@@ -281,6 +332,7 @@ void print_usage(const char* argv0, bool server) {
 
 bool parse_args(int argc, char** argv, TrellisParams& p) {
     int positional = 0;
+    std::string edit_res = std::to_string(p.hr_res);
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -327,6 +379,30 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--mv-stages")            { const char* v = need(a.c_str()); if (!v) return false;
                                                   std::string error;
                                                   if (!parse_mv_stages(v, p.mv_stages, error)) { fprintf(stderr, "[trellis] %s\n", error.c_str()); return false; } }
+        else if (a == "--edit-mesh" || a == "--edit-region" || a == "--edit-mask") {
+            const char* v = need(a.c_str());
+            if (!v || !*v) return false;
+            (a == "--edit-mesh" ? p.edit_mesh : a == "--edit-mask" ? p.edit_mask : p.edit_region) = v;
+        }
+        else if (a == "--edit-source-image" || a == "--edit-source-ss") {
+            const char* v = need(a.c_str());
+            if (!v || !*v) return false;
+            (a == "--edit-source-image" ? p.edit_source_image : p.edit_source_ss) = v;
+        }
+        else if (a == "--edit-local-texture")    { p.edit_local_texture = true; }
+        else if (a == "--edit-no-kv")            { p.edit_no_kv = true; }
+        else if (a == "--edit-blend") {
+            const char* v = need(a.c_str()); if (!v) return false;
+            char* end = nullptr;
+            const float width = std::strtof(v, &end);
+            if (v == end || *end || !(width >= 0 && width <= 0.5f)) {
+                fprintf(stderr, "[trellis] --edit-blend must be between 0 and 0.5\n");
+                return false;
+            }
+            p.edit_blend = width;
+        }
+        else if (a == "--edit-splice")          { p.edit_splice = true; }
+        else if (a == "--edit-preserve")        { p.edit_preserve = true; }
         else if (a == "--refine-mesh")          { const char* v = need(a.c_str()); if (!v) return false; p.refine_mesh = v; }
         else if (a == "--refine-coords")        { const char* v = need(a.c_str()); if (!v) return false;
                                                   if      (std::strcmp(v, "auto") == 0)    p.refine_coords = -1;
@@ -372,7 +448,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--vulkan-fallback")      { p.vulkan_fallback = 1; }
         else if (a == "--no-vulkan-fallback")   { p.vulkan_fallback = 0; }
         else if (a == "-s" || a == "--seed")    { const char* v = need(a.c_str()); if (!v) return false; p.seed = (uint32_t)atoi(v); }
-        else if (a == "--res")                  { const char* v = need(a.c_str()); if (!v) return false; p.set_res(atoi(v)); }
+        else if (a == "--res")                  { const char* v = need(a.c_str()); if (!v) return false; edit_res = v; p.set_res(atoi(v)); }
         else if (a == "--max-tokens")           { const char* v = need(a.c_str()); if (!v) return false; p.max_tokens = atoi(v); }
         else if (a == "--bg-removal")           { const char* v = need(a.c_str()); if (!v) return false;
                                                   if (std::strcmp(v, "auto") == 0) p.birefnet = -1;
@@ -417,7 +493,6 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--fa-f32")               { p.fa_fast = 0; }
         else if (a == "--no-fa")                { p.no_fa = true; }
         else if (a == "--require-gpu")          { p.require_gpu = true; }
-        else if (a == "--threads")              { const char* v = need(a.c_str()); if (!v) return false; p.threads = atoi(v); }
         else if (a == "--gss")                  { const char* v = need(a.c_str()); if (!v) return false; p.gss = (float)atof(v); }
         else if (a == "--gsh")                  { const char* v = need(a.c_str()); if (!v) return false; p.gsh = (float)atof(v); }
         else if (a == "--host")                 { const char* v = need(a.c_str()); if (!v) return false; p.host = v; }
@@ -428,6 +503,10 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (positional == 0)               { p.image  = a; positional = 1; }
         else if (positional == 1)               { p.output = a; positional = 2; }
         else                                    { fprintf(stderr, "[trellis] unexpected argument: %s\n", a.c_str()); return false; }
+    }
+    if (!p.edit_mesh.empty() && edit_res != "512" && edit_res != "1024" && edit_res != "1536") {
+        fprintf(stderr, "[trellis] --edit-mesh requires --res 512|1024|1536\n");
+        return false;
     }
     if (p.retopo && ((p.retopo_grid!=512 && p.retopo_grid!=1024 && p.retopo_grid!=1536) ||
                      p.retopo_first_faces<0 || p.retopo_final_faces<=0 ||

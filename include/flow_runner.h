@@ -1,6 +1,7 @@
 // Flow-DiT runner (dense grid or sparse voxel) + FlowEuler guidance-interval sampler.
 #pragma once
 #include <memory>
+#include <cstdint>
 #include <vector>
 #include <array>
 #include <functional>
@@ -17,7 +18,23 @@ namespace trellis {
 struct Model;
 class GraphExec;
 
+// One source weight per token. Clean features have the same token-major layout as the noise.
+struct FlowPins {
+    std::vector<float> mask;
+    std::vector<float> clean;
+    // Inversion states in denoising order, indexed by source row, not target row.
+    std::vector<int> source_index;
+    std::vector<std::vector<float>> trajectory;
+};
+
+struct AttentionMap {
+    const std::vector<std::array<int,3>>& coords;
+    const FlowPins& pins;
+};
+
 struct SamplerParams {
+    const FlowPins* pins = nullptr;
+    std::function<void(int)> begin_step;
     int   steps             = 12;
     float guidance_strength = 7.5f;
     float guidance_rescale  = 0.0f;
@@ -47,10 +64,12 @@ struct FlowCond {
 class DitRunner {
 public:
     DitRunner(const Model& m, const DiTParams& p, int N, int n_cond,
-              const std::vector<float>& rope_cos, const std::vector<float>& rope_sin);
+              const std::vector<float>& rope_cos, const std::vector<float>& rope_sin,
+              const AttentionMap* ref = nullptr);
     ~DitRunner();
     // xt: [in_ch*N] channel-major. Returns velocity [out_ch*N].
-    std::vector<float> forward(const std::vector<float>& xt, float t_scaled, const FlowCond& c);
+    std::vector<float> forward(const std::vector<float>& xt, float t_scaled, const FlowCond& c,
+                               const std::vector<float>* source = nullptr, const float* source_cond = nullptr);
     int N() const { return N_; }
 private:
     const Model& m_; DiTParams p_; int N_, Lc_;
@@ -59,6 +78,9 @@ private:
     std::unique_ptr<GraphExec> exec_;
     ggml_tensor *gh0_, *gtf_, *gcond_, *gproj_ = nullptr, *gcos_, *gsin_, *gout_;
     std::vector<float> rcos_, rsin_;   // re-uploaded each forward (gallocr may reuse input buffers)
+    DiTReference ref_{};
+    std::vector<float> source_cos_, source_sin_, weight_;
+    std::vector<int32_t> rows_;
     std::map<std::string, ggml_tensor*> inter_;   // [dbg] named intermediates for NaN localization
     bool dbg_nan_ = false, dbg_done_ = false;
     int  n_fwd_ = 0;
@@ -68,10 +90,14 @@ private:
 DitRunner* make_dense_runner(const Model& m, const DiTParams& p, int R, int n_cond);
 // Sparse factory: RoPE from real voxel coords [N][3]. N = coords.size().
 DitRunner* make_sparse_runner(const Model& m, const DiTParams& p,
-                              const std::vector<std::array<int,3>>& coords, int n_cond);
+                              const std::vector<std::array<int,3>>& coords, int n_cond,
+                              const AttentionMap* ref = nullptr);
 
 // FlowEuler guidance-interval sampler over an arbitrary forward functor.
 using FlowFwd = std::function<std::vector<float>(const std::vector<float>&, float, const FlowCond&)>;
+std::vector<std::vector<float>> invert_flow(const FlowFwd& fwd, std::vector<float> clean,
+                                             const FlowCond& cond, const FlowCond& neg,
+                                             const SamplerParams& sp);
 std::vector<float> sample_flow(const FlowFwd& fwd, std::vector<float> sample,
                                const FlowCond& cond, const FlowCond& neg_cond,
                                const SamplerParams& sp,

@@ -30,6 +30,17 @@ struct DiTParams {
     int   proj_ch      = 0;       // proj_in_channels: 1024 bare, 2048 with the NAF branch
 };
 
+// Second stream for mesh edits. Rows map target tokens to the source stream.
+// The source has its own token count and positions, but shares time and weights.
+struct DiTReference {
+    ggml_tensor *latent, *cond, *cos, *sin, *rows, *weight;
+    ggml_tensor* live_weight = nullptr;
+};
+
+// Blend a key or value tensor [head_dim, heads, tokens] by source row.
+ggml_tensor* reuse_attention_rows(ggml_context* c, ggml_tensor* live, ggml_tensor* src,
+                                  const DiTReference& ref);
+
 // Build the dense SS-flow forward graph (B=1). All input tensors live in `gctx`
 // and must be flagged ggml_set_input by the caller; weights come from `m`.
 //   h0   : [in_ch, L]          patchified input (channel-major)
@@ -41,6 +52,7 @@ struct DiTParams {
 ggml_tensor* build_dit_dense(ggml_context* gctx, const Model& m, const DiTParams& p,
                              ggml_tensor* h0, ggml_tensor* tfreq, ggml_tensor* cond,
                              ggml_tensor* proj, ggml_tensor* cos, ggml_tensor* sin,
-                             std::map<std::string, ggml_tensor*>* inter = nullptr);
+                             std::map<std::string, ggml_tensor*>* inter = nullptr,
+                             const DiTReference* ref = nullptr);
 
 } // namespace trellis

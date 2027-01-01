@@ -134,7 +134,7 @@ function toForm(image: Blob, p: GenParams, views: ExtraView[], extra?: ExtraFile
   const fd = new FormData();
   const mode = p.model ?? "trellis";
   fd.append("image", image, "input.png");
-  if (mode === "trellis" && views.length) {
+  if ((mode === "trellis" || mode === "edit") && views.length) {
     views.forEach((v, i) => fd.append("image", v.image, `view${i + 1}.png`));
     fd.append("azimuths", [p.mainAz ?? 0, ...views.map((v) => v.az)].map(String).join(","));
     fd.append("elevations", [p.mainEl ?? 0, ...views.map((v) => v.el)].map(String).join(","));
@@ -144,13 +144,39 @@ function toForm(image: Blob, p: GenParams, views: ExtraView[], extra?: ExtraFile
   if (mode === "direct3d" || mode === "pixal3d" || mode === "trellis") {
     fd.append("model", mode);
   }
+  if (mode === "edit") {
+    const e = p.edit;
+    if (!e || (!e.mask && !e.region)) throw Error("Select an area on the source mesh.");
+    fd.append("task", "edit");
+    fd.append("model", "trellis");
+    fd.append("mesh", e.mesh, e.mesh.name);
+    if (e.mask) fd.append("edit_mask", e.mask, "selection.mask");
+    else fd.append("edit_region", e.region!);
+    fd.append("edit_blend", String(e.blend));
+    fd.append("steps", String(e.steps));
+    if (e.output === "preserve") fd.append("edit_preserve", "on");
+    if (e.output === "splice") fd.append("edit_splice", "on");
+    if (e.output === "local") fd.append("edit_local_texture", "on");
+    if (e.source) {
+      fd.append("edit_source_image", e.source, "source.png");
+      if (e.guide) fd.append("edit_source_ss", e.guide, "source.ssc");
+      if (!e.reuse) fd.append("edit_no_kv", "on");
+    }
+    if (e.output !== "preserve" && e.faces) fd.append("faces", String(e.faces));
+    if (e.output === "splice" || e.output === "local" || e.output === "global") {
+      if (e.atlas) fd.append("atlas", String(e.atlas));
+      fd.append("normal_map", e.normal ? "on" : "off");
+      fd.append("webp", e.webp ? "on" : "off");
+    }
+  }
   fd.append("seed", String(p.seed));
   fd.append("resolution", String(p.resolution));
   if (p.bgRemoval !== "auto") fd.append("bg_removal", p.bgRemoval);
   fd.append("uv", p.uv);
   const textured = mode === "texture-mesh" ? true : p.texture;
-  if (!textured) fd.append("texture", "off");
-  if (textured && p.texRes && p.texRes !== "auto") {
+  if (mode==="edit") fd.append("texture",textured?"on":"off");
+  else if (!textured) fd.append("texture", "off");
+  if (p.edit?.output !== "preserve" && textured && p.texRes && p.texRes !== "auto") {
     fd.append("tex_res", String(p.texRes));
   }
   if (mode === "texture-mesh" && extra?.textureMesh) {
@@ -240,14 +266,15 @@ export async function generate(
   hooks: GenerateHooks = {},
 ): Promise<GenerateResult> {
   const url = await base();
-  const activeViews = (params.model ?? "trellis") === "trellis" ? views : [];
-  if (activeViews.length) {
+  const activeViews = params.model === "edit" || (params.model ?? "trellis") === "trellis" ? views : [];
+  if (activeViews.length || params.model === "edit") {
     const res = await fetch(`${url}/capabilities`, { signal, cache: "no-store" });
     if (!res.ok && res.status !== 404 && res.status !== 405) {
       throw new Error(await errorOf(res, `Could not check server capabilities (HTTP ${res.status}).`));
     }
     const caps = res.ok ? await res.json().catch(() => null) : null;
-    if (caps?.multiview !== true) {
+    if (params.model === "edit" && caps?.editing !== true) throw Error("Update trellis-server for mesh editing.");
+    if (activeViews.length && caps?.multiview !== true) {
       throw new Error("Update trellis-server for multi-view generation, or use a single image.");
     }
   }
@@ -258,6 +285,10 @@ export async function generate(
         geomImage: extra.geomImage ? await prepareImage(extra.geomImage) : null,
       }
     : undefined;
+  if (params.model === "edit" && params.edit?.source) {
+    const source = new File([await prepareImage(params.edit.source)], "source.png");
+    params = { ...params, edit: { ...params.edit, source } };
+  }
   const form = () =>
     toForm(
       pngs[0],
@@ -267,7 +298,7 @@ export async function generate(
     );
 
   const sub = await fetch(`${url}/jobs`, { method: "POST", body: form(), signal });
-  if (!activeViews.length && (sub.status === 404 || sub.status === 405)) {
+  if (params.model !== "edit" && !activeViews.length && (sub.status === 404 || sub.status === 405)) {
     // Server predates the job API: one synchronous request.
     const res = await fetch(`${url}/generate`, { method: "POST", body: form(), signal });
     if (!res.ok) throw new Error(await errorOf(res, `generation failed (HTTP ${res.status})`));
@@ -334,4 +365,68 @@ export async function waitForJob(
   if (glb.size === 0) throw new Error("server returned an empty model");
   fetch(url, { method: "DELETE" }).catch(() => {});
   return { glb };
+}
+
+export async function previewMesh(mesh: File, output: string, signal: AbortSignal): Promise<ArrayBuffer> {
+  const fd = new FormData();
+  fd.append("mesh",mesh,mesh.name);
+  fd.append("output",output);
+  const res = await fetch((await base())+"/edit/preview", { method:"POST", body:fd, signal });
+  if (!res.ok) throw Error(await errorOf(res,"Mesh preview failed. Check your server version."));
+  return res.arrayBuffer();
+}
+
+interface PrintStats {
+  region_strength?: number | "auto";
+  strength_counts?: number[];
+  region_selected?: number;
+  region_improved?: number;
+  region_resolved?: number;
+  region_changed?: number;
+  detail?: boolean;
+  detail_fitted?: boolean;
+  detail_thin?: number;
+  triangles: number;
+  parts: number;
+  removed: number;
+  pitch_mm: number;
+  probes: number;
+  thin: number;
+  thin_xyz: number[];
+  surface_probes?: number;
+  surface_thin?: number;
+  surface_thin_before?: number;
+  surface_passes?: number;
+  surface_xyz?: number[];
+  thin_before?: number;
+  probes_before?: number;
+  layers_added?: number;
+  smooth?: number;
+}
+
+export async function preparePrint(body: FormData, signal: AbortSignal) {
+  const type = "application/vnd.trellis.wall-map";
+  const res = await fetch((await base()) + "/print", {
+    method: "POST", body, signal, headers: { Accept: type },
+  });
+  if (!res.ok) throw Error(await errorOf(res, "Could not prepare the print mesh."));
+  const stats = JSON.parse(res.headers.get("X-Print-Stats") || "null") as PrintStats | null;
+  if (!stats?.triangles) throw Error("Missing print measurements. Check your server version.");
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const n = stats.triangles;
+  const end = 84 + 50 * n;
+  const mapped = res.headers.get("Content-Type")?.split(";")[0] === type;
+  const view = new DataView(bytes.buffer);
+  if (!Number.isSafeInteger(n) || n < 1 || bytes.length !== end + (mapped ? 4 * n : 0) ||
+      view.getUint32(80, true) !== n) throw Error("Incomplete STL. Prepare the model again.");
+  if (!mapped) return { stats, bytes }; // Older server or beyond the surface check limits.
+  if (n !== stats.surface_probes || n > 2_000_000) throw Error("Invalid wall map size.");
+  const paths = new Float32Array(n);
+  const target = Math.fround(Number(body.get("wall_mm")));
+  for (let i = 0; i < n; ++i) {
+    const mm = view.getFloat32(end + 4 * i, true);
+    if (!(mm >= 0 && mm <= target)) throw Error("Invalid wall measurement.");
+    paths[i] = mm;
+  }
+  return { stats, bytes: bytes.slice(0, end), paths };
 }

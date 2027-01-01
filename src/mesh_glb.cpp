@@ -327,14 +327,20 @@ bool write_glb_textured(const char* path, const float* verts, int64_t V, const f
                         const int32_t* faces, int64_t F,
                         const unsigned char* base_rgba, const unsigned char* mr_rgba, int T,
                         bool double_sided, int64_t seed, const char* copyright, bool use_webp,
-                        const unsigned char* nrm_rgba, const float* tangents) {
+                        const unsigned char* nrm_rgba, const float* tangents,
+                        int texture_height, const float* gltf_normals) {
+    const int H = texture_height > 0 ? texture_height : T;
     // rotate positions (x,z,-y) + min/max
     std::vector<float> pos((size_t)V*3);
     float mn[3]={FLT_MAX,FLT_MAX,FLT_MAX}, mx[3]={-FLT_MAX,-FLT_MAX,-FLT_MAX};
     for (int64_t i=0;i<V;++i){ float ox=verts[3*i],oy=verts[3*i+1],oz=verts[3*i+2]; float p[3]={ox,oz,-oy};
         for(int c=0;c<3;++c){pos[3*i+c]=p[c]; mn[c]=std::min(mn[c],p[c]); mx[c]=std::max(mx[c],p[c]);} }
     if (V==0){mn[0]=mn[1]=mn[2]=0;mx[0]=mx[1]=mx[2]=0;}
-    const auto nrm=welded_normals_gltf(pos.data(),V,faces,F);
+    std::vector<float> nrm;
+    if (!gltf_normals) {
+        nrm=welded_normals_gltf(pos.data(),V,faces,F);
+        gltf_normals=nrm.data();
+    }
 
     // encode textures — lossy WebP at the reference's quality when available,
     // PNG otherwise
@@ -343,8 +349,8 @@ bool write_glb_textured(const char* path, const float* verts, int64_t V, const f
 #ifdef TRELLIS_HAVE_WEBP
     if (use_webp) {
         uint8_t* ob = nullptr; uint8_t* om = nullptr;
-        const size_t nb = WebPEncodeRGBA(base_rgba, T, T, T*4, 80.f, &ob);
-        const size_t nm = WebPEncodeRGBA(mr_rgba, T, T, T*4, 80.f, &om);
+        const size_t nb = WebPEncodeRGBA(base_rgba, T, H, T*4, 80.f, &ob);
+        const size_t nm = WebPEncodeRGBA(mr_rgba, T, H, T*4, 80.f, &om);
         if (nb && nm) {
             pngB.assign(ob, ob + nb);
             pngM.assign(om, om + nm);
@@ -354,22 +360,23 @@ bool write_glb_textured(const char* path, const float* verts, int64_t V, const f
     }
 #endif
     if (!webp) {
-        stbi_write_png_to_func(png_collect, &pngB, T, T, 4, base_rgba, T*4);
-        stbi_write_png_to_func(png_collect, &pngM, T, T, 4, mr_rgba, T*4);
+        stbi_write_png_to_func(png_collect, &pngB, T, H, 4, base_rgba, T*4);
+        stbi_write_png_to_func(png_collect, &pngM, T, H, 4, mr_rgba, T*4);
     }
 
+    if (pngB.empty() || pngM.empty()) return false;
     auto pad4=[](std::vector<uint8_t>&b){ while(b.size()%4) b.push_back(0); };
     // Optional tangent-space normal map: a third image plus a TANGENT accessor so
     // viewers use the exact frame the bake used. Always PNG — lossy WebP on a normal
     // map shows up as shading noise — which is valid alongside EXT_texture_webp.
     const bool has_nrm = nrm_rgba != nullptr && tangents != nullptr;
     std::vector<uint8_t> pngN;
-    if (has_nrm) stbi_write_png_to_func(png_collect, &pngN, T, T, 4, nrm_rgba, T*4);
+    if (has_nrm) stbi_write_png_to_func(png_collect, &pngN, T, H, 4, nrm_rgba, T*4);
     const uint32_t posB=(uint32_t)(V*12), nrmB=(uint32_t)(V*12), uvB=(uint32_t)(V*8),
                    tanB=has_nrm ? (uint32_t)(V*16) : 0u, idxB=(uint32_t)(F*12);
     std::vector<uint8_t> bin(posB+nrmB+uvB+tanB+idxB);
     std::memcpy(bin.data(), pos.data(), posB);
-    std::memcpy(bin.data()+posB, nrm.data(), nrmB);
+    std::memcpy(bin.data()+posB, gltf_normals, nrmB);
     std::memcpy(bin.data()+posB+nrmB, uv, uvB);
     if (has_nrm) {   // same TRELLIS->glTF rotation as the positions; w unchanged
         float* tan = (float*)(bin.data()+posB+nrmB+uvB);

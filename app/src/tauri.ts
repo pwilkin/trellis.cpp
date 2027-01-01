@@ -33,13 +33,14 @@ export async function saveBytes(defaultName: string, bytes: Uint8Array): Promise
     const { writeFile } = await import("@tauri-apps/plugin-fs");
     const path = await save({
       defaultPath: defaultName,
-      filters: [{ name: "glTF binary", extensions: ["glb"] }],
+      filters: defaultName.endsWith(".stl") ? [{ name: "Binary STL", extensions: ["stl"] }] :
+        defaultName.endsWith(".mask") ? [{ name: "Studio mask", extensions: ["mask"] }] : [{ name: "glTF binary", extensions: ["glb"] }],
     });
     if (!path) return false;
     await writeFile(path, bytes);
     return true;
   }
-  const blob = new Blob([bytes as BlobPart], { type: "model/gltf-binary" });
+  const blob = new Blob([bytes as BlobPart], { type: defaultName.endsWith(".stl") ? "model/stl" : defaultName.endsWith(".mask") ? "application/octet-stream" : "model/gltf-binary" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

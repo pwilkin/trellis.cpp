@@ -29,8 +29,11 @@
 //                    "refine_coords" (auto|encoder|voxel) and "restore_transform" (on|off).
 //                    Re-generates the mesh from the view(s) on the mesh's own voxels
 //                    (docs/spec/31-mesh-refine.md). model=pixal3d -> 400.
-//   POST /jobs        asynchronous form of the two above (same fields; "task"=refine selects
-//                    /refine) -> 202 {"id","status","position"}. Use it for long runs: the
+//   POST /edit        mesh + image(s), edit_region or edit_mask, optional source image and guide.
+//   POST /print         mesh + optional height_mm, wall_mm, grid, close_radius, largest_only, reinforce, smooth -> binary STL.
+//   POST /edit/preview   CPU mesh preview for selection.
+//   POST /jobs        asynchronous generation, refinement (task=refine) or editing (task=edit)
+//                    -> 202 {"id","status","position"}. Use it for long runs: the
 //                    synchronous endpoints hold one request open for the whole run, which a
 //                    browser or proxy may time out (Firefox gives up after 300 s).
 //   GET  /jobs/{id}         -> {"status": queued|running|done|error, "position", "elapsed",
@@ -46,6 +49,10 @@
 // Keeping the process resident avoids re-initializing the GPU backend on every request.
 #include "trellis_args.h"
 #include "trellis_run.h"
+#include "print_mesh.h"
+#include <cstring>
+#include "edit_material.h"
+#include "edit_splice.h"
 #include "retopo_process.h"
 #include "httplib.h"
 
@@ -89,6 +96,9 @@ bool write_file_bytes(const std::string& path, const std::string& data) {
 // std::tmpnam on MSVC yields drive-root paths ("\sXXX.N") that a non-elevated
 // process cannot write; stage scratch files in the real temp directory instead.
 std::string temp_stem(const std::string& workdir = {}) {
+    // The desktop and web servers can share a directory and both start at request zero.
+    static const std::string prefix = "trellis-req-" + std::to_string(std::random_device{}()) +
+                                      "-" + std::to_string(std::random_device{}()) + "-";
     static std::atomic<unsigned> counter{0};
     std::error_code ec;
     std::filesystem::path dir = workdir.empty() ? std::filesystem::temp_directory_path(ec)
@@ -97,7 +107,7 @@ std::string temp_stem(const std::string& workdir = {}) {
     std::filesystem::create_directories(dir,ec);
     if (ec) throw std::runtime_error("cannot create request workdir: " + ec.message());
     auto n = counter.fetch_add(1);
-    return (dir / ("trellis-req-" + std::to_string(n))).string();
+    return (dir / (prefix + std::to_string(n))).string();
 }
 
 void bad_request(httplib::Response& res, const std::string& msg) {
@@ -466,10 +476,181 @@ const char* state_name(Job::State s) {
     return "?";
 }
 
-// Validates a /generate, /refine or /jobs request into a Job. Returns nullptr with a 400 (or
+// Uploaded meshes and auxiliary files never supply paths to the worker.
+bool edit_fields(const httplib::Request& req, Job& job, httplib::Response& res) {
+    auto& p = job.p;
+    auto fail = [&](const std::string& msg) { bad_request(res,msg); return false; };
+    auto field = [&](const char* key) { return req.get_file_value(key).content; };
+    if (!req.has_file("mesh") || req.has_file("refine_coords") || req.has_file("restore_transform") ||
+        req.has_file("geom_image") || req.has_file("coarse_mesh") || req.has_file("texture_mesh"))
+        return fail("Editing requires mesh and target image(s), without refinement or other mesh inputs");
+    if (req.has_file("resolution")) {
+        const auto v = field("resolution");
+        if (v!="512" && v!="1024" && v!="1536") return fail("Edit resolution must be 512, 1024 or 1536");
+    }
+    auto stage = [&](std::string& path, const std::string& suffix, std::string data) {
+        path = job.stem + suffix;
+        job.staged.push_back(path);
+        job.bytes.push_back(std::move(data));
+    };
+    auto mesh = req.get_file_value("mesh");
+    if (mesh.content.size()<4) return fail("Empty source mesh");
+    const auto ext = mesh_ext_for_upload(mesh.filename,mesh.content);
+    p.edit_uploaded = true;
+    stage(p.edit_mesh, "_mesh"+ext, std::move(mesh.content));
+    if (req.has_file("edit_region")) {
+        p.edit_region = field("edit_region");
+        trellis::EditBox box;
+        std::string error;
+        float lo[3]={}, hi[3]={1,1,1};
+        if (p.edit_region.size()>512 || p.edit_region.find('\0')!=std::string::npos ||
+            !trellis::parse_edit_region(p.edit_region,lo,hi,box,error))
+            return fail(error.empty() ? "Invalid edit_region" : error);
+    }
+    if (req.has_file("edit_mask")) {
+        auto mask = field("edit_mask");
+        constexpr int n = trellis::kEditMaskSize;
+        if (mask.size()!=n*n*n || mask.find_first_not_of("\0\1",0,2)!=std::string::npos ||
+            mask.find(char(1))==std::string::npos || mask.find(char(0))==std::string::npos)
+            return fail("edit_mask must contain 96 cubed bytes with both 0 and 1");
+        stage(p.edit_mask, "_edit.mask", std::move(mask));
+    }
+    if (req.has_file("edit_source_image")) {
+        auto image = field("edit_source_image");
+        if (image.size()<4) return fail("Empty source image");
+        stage(p.edit_source_image, "_source.png", std::move(image));
+    }
+    if (req.has_file("edit_source_ss")) {
+        auto ss = field("edit_source_ss");
+        if (ss.size()!=4096*8*sizeof(float)) return fail("Invalid structure guide size");
+        stage(p.edit_source_ss, "_source.ssc", std::move(ss));
+    }
+    for (auto item : {std::make_pair("edit_preserve",&p.edit_preserve),
+                      std::make_pair("edit_splice",&p.edit_splice),
+                      std::make_pair("edit_local_texture",&p.edit_local_texture),
+                      std::make_pair("edit_no_kv",&p.edit_no_kv)})
+        if (req.has_file(item.first) && !parse_bool_str(field(item.first),*item.second))
+            return fail(std::string(item.first)+" must be on or off");
+    if (req.has_file("edit_blend") && (!parse_float_str(field("edit_blend"),p.edit_blend) ||
+        p.edit_blend<0 || p.edit_blend>.5f)) return fail("edit_blend must be between 0 and 0.5");
+    if (req.has_file("steps") && (!parse_int_str(field("steps"),p.steps) ||
+        p.steps<1 || p.steps>100)) return fail("steps must be between 1 and 100");
+    if ((p.edit_preserve || p.transfer_material()) && ext!=".glb")
+        return fail("Preservation and local texture require a GLB");
+    std::vector<trellis::ViewSpec> views;
+    std::string error;
+    if (!trellis::resolve_views(p,views,error)) return fail(error);
+    return true;
+}
+
+// Keep the GPU worker free while a client exports a previous result.
+void print_mesh(const httplib::Request& req, httplib::Response& res) {
+    static std::mutex printing;
+    std::unique_lock<std::mutex> lock(printing,std::try_to_lock);
+    if (!lock) return json_error(res,429,"Another print export is running. Try again shortly.");
+    if (!req.has_file("mesh")) return bad_request(res,"Missing mesh");
+    trellis::PrintOptions o;
+    const auto accept = req.get_header_value("Accept");
+    o.comparison = accept == trellis::comparison_type;
+    const bool mapped = o.comparison || accept == trellis::wall_map_type;
+    o.heatmap = mapped || req.has_file("regions");
+    try {
+        for (const auto& entry:req.files) {
+            const auto& name=entry.first;
+            const auto& value=entry.second.content;
+            if (name=="mesh") continue;
+            if (name=="region_mask" || name=="region_base") {
+                if (value.empty() || req.files.count(name)!=1) return bad_request(res,"Invalid print selection");
+                (name=="region_mask" ? o.region_mask : o.region_base)=value;
+                continue;
+            }
+            if (name=="regions") {
+                if (value.empty() || value.size()>4096 || req.files.count(name)!=1)
+                    return bad_request(res,"Invalid regions");
+                o.regions=value;
+                continue;
+            }
+            if (value.empty() || value.size()>32) return bad_request(res,"Invalid print setting");
+            size_t end=0;
+            if (name=="height_mm") o.height_mm=std::stod(value,&end);
+            else if (name=="wall_mm") o.wall_mm=std::stod(value,&end);
+            else if (name=="region_strength") {
+                if (req.files.count(name)!=1 || (!req.has_file("region_mask") && !req.has_file("regions")))
+                    return bad_request(res,"Strength requires one region selection");
+                if (value=="auto") { o.auto_strength=true; continue; }
+                o.region_strength=std::stoi(value,&end);
+            }
+            else if (name=="grid") o.grid=std::stoi(value,&end);
+            else if (name=="close_radius") o.close_radius=std::stoi(value,&end);
+            else if (name=="smooth") o.smooth=std::stoi(value,&end);
+            else if (name=="reinforce" && value=="detail") { o.detail=true; continue; }
+            else if (name=="reinforce" && value=="thin") { o.reinforce_thin=true; continue; }
+            else if (name=="reinforce" && parse_bool_str(value,o.reinforce)) continue;
+            else if (name=="largest_only" && parse_bool_str(value,o.largest_only)) continue;
+            if (end!=value.size()) return bad_request(res,"Invalid print setting");
+        }
+    } catch (const std::exception&) { return bad_request(res,"Invalid print setting"); }
+    try {
+        if (o.detail && !req.has_file("smooth")) o.smooth=3;
+        const auto& file=req.files.find("mesh")->second;
+        const auto path=temp_stem()+"_print"+mesh_ext_for_upload(file.filename,file.content);
+        struct Cleanup { const std::string& path; ~Cleanup(){ std::remove(path.c_str()); } } cleanup{path};
+        if (!write_file_bytes(path,file.content)) return json_error(res,500,"Could not stage mesh");
+        trellis::Mesh mesh;
+        std::string error;
+        if (!trellis::load_mesh(path,mesh,error,nullptr,nullptr,true)) return bad_request(res,error);
+        auto result=trellis::prepare_print(mesh,o);
+        res.set_header("X-Print-Stats",result.stats_json());
+        res.set_header("Access-Control-Expose-Headers","X-Print-Stats");
+        if (mapped && !result.short_mm.empty()) {
+            res.set_content(std::move(result).encode(o.comparison),accept);
+        } else res.set_content(std::move(result.stl),"model/stl");
+    } catch (const std::invalid_argument& e) { bad_request(res,e.what()); }
+      catch (const std::exception& e) { json_error(res,500,e.what()); }
+}
+
+// The selection canvas uses the same loader and world coordinates as the worker.
+// Binary layout: vertex and triangle counts, XYZ float32s, index triples (uint32).
+void edit_preview(const httplib::Request& req, httplib::Response& res) {
+    if (!req.has_file("mesh")) return bad_request(res,"Missing mesh");
+    const auto& file = req.get_file_value("mesh");
+    try {
+        const auto path = temp_stem()+"_preview"+mesh_ext_for_upload(file.filename,file.content);
+        struct Cleanup { const std::string& path; ~Cleanup(){ std::remove(path.c_str()); } } cleanup{path};
+        if (!write_file_bytes(path,file.content)) return json_error(res,500,"Could not stage mesh");
+        trellis::Mesh mesh;
+        trellis::EditableGlb original;
+        trellis::EditMaterial material;
+        std::string error;
+        const auto output = req.get_file_value("output").content;
+        if (!output.empty() && output!="preserve" && output!="splice" && output!="local" && output!="global" && output!="clay")
+            return bad_request(res, "Unknown edit preview output");
+        if (!trellis::load_mesh(path,mesh,error,(output=="preserve" || output=="splice") ? &original : nullptr,
+                                (output=="local" || output=="splice") ? &material : nullptr,true))
+            return bad_request(res,error);
+        if (output=="splice") {
+            try { trellis::validate_splice_material(material); }
+            catch (const std::exception& e) { return bad_request(res,e.what()); }
+        }
+        if (mesh.V()>5000000 || mesh.F()>5000000) return bad_request(res,"Preview supports up to five million vertices and triangles");
+        uint32_t header[2] = {(uint32_t)mesh.V(),(uint32_t)mesh.F()};
+        std::string body((const char*)header,sizeof(header));
+        body.append((const char*)mesh.verts.data(),mesh.verts.size()*sizeof(float));
+        body.append((const char*)mesh.faces.data(),mesh.faces.size()*sizeof(int32_t));
+        res.set_content(std::move(body),"application/octet-stream");
+    } catch (const std::exception& e) { json_error(res,500,e.what()); }
+}
+
+// Validates a /generate, /refine, /edit or /jobs request into a Job. Returns nullptr with a 400 (or
 // 500) already set on `res`.
 std::shared_ptr<Job> make_job(const httplib::Request& req, httplib::Response& res,
-                              const trellis::TrellisParams& base, bool refine) {
+                              const trellis::TrellisParams& base, bool refine, bool edit = false) {
+    for (const auto& entry : req.files) {
+        if (entry.first.compare(0,5,"edit_") == 0 && !edit) {
+            bad_request(res,"Use task=edit or POST /edit for edit fields");
+            return nullptr;
+        }
+    }
     if (refine && !req.has_file("mesh")) {
         json_error(res, 400, "missing 'mesh' file part (GLB or OBJ)");
         return nullptr;
@@ -563,6 +744,7 @@ std::shared_ptr<Job> make_job(const httplib::Request& req, httplib::Response& re
         job->bytes.push_back(images[0].content);
     }
     p.output = stem + ".glb";
+    if (edit && !edit_fields(req,*job,res)) return nullptr;
     if (refine) {
         // Detected by magic: binary glTF, else treated as OBJ/PLY (load_mesh re-checks).
         const auto& mf = req.get_file_value("mesh");
@@ -607,7 +789,7 @@ void execute(Job& job) {
         }
     }
     fprintf(stderr, "[trellis-server] %s %s: %zu image(s), %zu-byte first image, seed %u, res %s, bg %s, uv %s, faces %d, atlas %s, webp %s, texture %s\n",
-            job.refine ? "refine" : "generate", job.id.c_str(), job.n_images, job.bytes[0].size(), p.seed,
+            !p.edit_mesh.empty() ? "edit" : job.refine ? "refine" : "generate", job.id.c_str(), job.n_images, job.bytes[0].size(), p.seed,
             p.cascade ? std::to_string(p.hr_res).c_str() : "512",
             p.birefnet < 0 ? "auto" : (p.birefnet ? "birefnet" : "threshold"), p.xatlas ? "xatlas" : "box",
             trellis::qem_face_target(p), p.tex > 0 ? std::to_string(p.tex).c_str() : "auto",
@@ -616,6 +798,8 @@ void execute(Job& job) {
     job.bytes.shrink_to_fit();
     std::string error_message = "3D reconstruction failed";
     try {
+        p.cache_edit_inversion = (p.host=="127.0.0.1" || p.host=="::1" || p.host=="localhost") &&
+                                 !std::getenv("TRELLIS_NO_EDIT_CACHE");
         int rc = trellis_run(p);
         if (rc == 0) job.glb = read_file_bytes(p.output);
     } catch (const std::exception& e) {
@@ -781,6 +965,10 @@ int main(int argc, char** argv) {
         return base.help ? 0 : 1;
     }
 
+    if (base.has_edit_options()) {
+        fprintf(stderr, "[trellis] send mesh editing options per request using POST /edit or /jobs\n");
+        return 1;
+    }
     JobQueue queue;
     httplib::Server svr;
 
@@ -799,6 +987,8 @@ int main(int argc, char** argv) {
         res.status = 204;  // headers added by the post-routing handler above
     });
 
+    svr.Post("/edit/preview", edit_preview);
+    svr.Post("/print", print_mesh);
     svr.Get("/health", [](const httplib::Request&, httplib::Response& res) {
         res.set_content("ok", "text/plain");
     });
@@ -818,12 +1008,14 @@ int main(int argc, char** argv) {
                                   (model_file_exists(M, "tex_flow_512.gguf") || model_file_exists(M, "tex_flow_1024.gguf"));
         const bool has_retopo = retopo_driver_available();
         auto bstr = [](bool v) { return v ? "true" : "false"; };
-        std::string body = std::string("{\"multiview\":true,\"models\":{") +
+        std::string body = std::string("{\"multiview\":true,\"editing\":true,\"edit_splice\":true,\"edit_repair\":true,\"print_mesh\":true,\"print_auto\":true,\"print_comparison\":true,\"models\":{") +
             "\"trellis\":" + bstr(has_trellis) +
             ",\"pixal3d\":" + bstr(has_pixal3d) +
             ",\"direct3d\":" + bstr(has_d3d_512) +
             ",\"direct3d_1024\":" + bstr(has_d3d_1024) +
             ",\"direct3d_1536\":" + bstr(has_d3d_1536) +
+            ",\"editing\":" + bstr(has_trellis && model_file_exists(M,"shape_enc.gguf")) +
+            ",\"edit_high\":" + bstr(model_file_exists(M,"shape_flow_1024.gguf")) +
             ",\"texture_mesh\":" + bstr(has_tex_mesh) +
             "},\"retopo\":" + bstr(has_retopo) + "}";
         res.set_content(body, "application/json");
@@ -832,8 +1024,8 @@ int main(int argc, char** argv) {
     // /generate and /refine: synchronous -- queue the job and hold the connection until it is
     // done. Kept for curl and older clients; a long run can outlast a browser's or proxy's
     // response timeout, which is what /jobs avoids.
-    auto run_sync = [&](const httplib::Request& req, httplib::Response& res, bool refine) {
-        auto job = make_job(req, res, base, refine);
+    auto run_sync = [&](const httplib::Request& req, httplib::Response& res, bool refine, bool edit = false) {
+        auto job = make_job(req, res, base, refine, edit);
         if (!job) return;
         job->sync = true;
         queue.submit(job);
@@ -843,6 +1035,7 @@ int main(int argc, char** argv) {
         res.set_content(job->glb.data(), job->glb.size(), "model/gltf-binary");
     };
     svr.Post("/generate", [&](const httplib::Request& req, httplib::Response& res) { run_sync(req, res, false); });
+    svr.Post("/edit", [&](const httplib::Request& req, httplib::Response& res) { run_sync(req,res,false,true); });
     svr.Post("/refine",   [&](const httplib::Request& req, httplib::Response& res) { run_sync(req, res, true); });
 
     // Asynchronous jobs: POST /jobs takes the /generate form (plus "task"=refine with a "mesh"
@@ -850,13 +1043,14 @@ int main(int argc, char** argv) {
     // queued (with position) / running / done / error; GET /jobs/{id}/result returns the GLB;
     // DELETE /jobs/{id} cancels a queued job or frees a finished one.
     svr.Post("/jobs", [&](const httplib::Request& req, httplib::Response& res) {
-        bool refine = false;
+        bool refine = false, edit = false;
         if (req.has_file("task")) {
             const std::string& t = req.get_file_value("task").content;
             if      (t == "refine")   refine = true;
-            else if (t != "generate") { json_error(res, 400, "task must be generate or refine"); return; }
+            else if (t == "edit") edit = true;
+            else if (t != "generate") { json_error(res, 400, "task must be generate, refine or edit"); return; }
         }
-        auto job = make_job(req, res, base, refine);
+        auto job = make_job(req, res, base, refine, edit);
         if (!job) return;
         queue.submit(job);
         res.status = 202;

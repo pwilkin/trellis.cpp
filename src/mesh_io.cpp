@@ -1,9 +1,22 @@
 #include "mesh_io.h"
+#include "edit_material.h"
+#include "stb_image.h"
+#ifdef TRELLIS_HAVE_WEBP
+#include <webp/decode.h>
+#endif
+#include <memory>
+#include <charconv>
+#include <climits>
+#include "mesh_glb.h"
+#include <stdexcept>
+#include <locale>
 
 #define CGLTF_IMPLEMENTATION
 #include "cgltf.h"
 
 #include <algorithm>
+#include <array>
+#include <set>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -25,16 +38,231 @@ std::string lower_ext(const std::string& path) {
     return e;
 }
 
-bool load_gltf(const std::string& path, Mesh& out, std::string& err) {
+// Use cgltf's bundled tokenizer to locate the two position bounds. Preserve the rest
+// of the JSON, including material extensions that cgltf does not interpret.
+void capture_glb(const cgltf_data& d, EditableGlb& out) {
+    auto require = [](bool ok) {
+        if (!ok) throw std::runtime_error("Deformation or exact replacement needs a self-contained, static GLB with one "
+            "untransformed triangle primitive and packed float positions (no tangents or morphs)");
+    };
+    require(d.bin && d.buffers_count == 1 && d.buffers[0].data == d.bin &&
+            d.meshes_count == 1 && d.nodes_count == 1 && d.nodes[0].mesh &&
+            !d.animations_count && !d.skins_count && d.meshes[0].primitives_count == 1);
+    const auto& node = d.nodes[0];
+    require(!node.has_translation && !node.has_rotation && !node.has_scale &&
+            !node.has_matrix && !node.has_mesh_gpu_instancing);
+    for (size_t i = 0; i < d.images_count; ++i) require(d.images[i].buffer_view && !d.images[i].uri);
+    const auto& prim = d.meshes[0].primitives[0];
+    require(prim.type == cgltf_primitive_type_triangles && !prim.targets_count && !prim.has_draco_mesh_compression);
+    const cgltf_accessor *pos = nullptr, *normal = nullptr;
+    for (size_t i = 0; i < prim.attributes_count; ++i) {
+        auto& a = prim.attributes[i];
+        require(a.type != cgltf_attribute_type_tangent);
+        if (a.type == cgltf_attribute_type_position) { require(!pos); pos = a.data; }
+        if (a.type == cgltf_attribute_type_normal) { require(!normal); normal = a.data; }
+    }
+    require(pos && pos->has_min && pos->has_max && pos->count > 0);
+    auto packed_offset = [&](const cgltf_accessor* a) {
+        const auto* view = a->buffer_view;
+        require(view && !a->is_sparse && a->type == cgltf_type_vec3 &&
+                a->component_type == cgltf_component_type_r_32f && a->stride == 12 &&
+                a->count == pos->count && view->offset <= d.bin_size && a->offset <= d.bin_size - view->offset);
+        const size_t offset = view->offset + a->offset;
+        require(a->count <= (d.bin_size - offset) / 12);
+        // Never patch bytes another accessor or image also references.
+        for (size_t i = 0; i < d.buffer_views_count; ++i) {
+            const auto& other = d.buffer_views[i];
+            require(!other.has_meshopt_compression);
+            if (&other != view)
+                require(other.offset >= offset + 12 * a->count || other.offset + other.size <= offset);
+        }
+        for (size_t i = 0; i < d.accessors_count; ++i)
+            require(!d.accessors[i].is_sparse && (&d.accessors[i] == a || d.accessors[i].buffer_view != view));
+        for (size_t i = 0; i < d.images_count; ++i) require(d.images[i].buffer_view != view);
+        for (size_t i = 0; i < prim.attributes_count; ++i)
+            if (prim.attributes[i].data == a) require(prim.attributes[i].type ==
+                    (a == pos ? cgltf_attribute_type_position : cgltf_attribute_type_normal));
+        return offset;
+    };
+    out.position_offset = packed_offset(pos);
+    out.has_normals = normal != nullptr;
+    if (normal) {
+        require(!normal->has_min && !normal->has_max);
+        out.normal_offset = packed_offset(normal);
+    }
+
+    jsmn_parser parser{};
+    int count = jsmn_parse(&parser, d.json, d.json_size, nullptr, 0);
+    require(count > 0);
+    std::vector<jsmntok_t> tok(count);
+    jsmn_init(&parser);
+    require(jsmn_parse(&parser, d.json, d.json_size, tok.data(), count) == count);
+    auto member = [&](int obj, const char* key) {
+        require(obj >= 0 && obj < count && tok[obj].type == JSMN_OBJECT);
+        int k = obj + 1;
+        for (int j = 0; j < tok[obj].size; ++j) {
+            require(k >= 0 && k + 1 < count);
+            if (cgltf_json_strcmp(&tok[k], (const uint8_t*)d.json, key) == 0) return k + 1;
+            k = cgltf_skip_json(tok.data(), k + 1);
+        }
+        throw std::runtime_error(std::string("missing GLB field ") + key);
+    };
+    const int accessors = member(0, "accessors");
+    require(tok[accessors].type == JSMN_ARRAY && (size_t)tok[accessors].size == d.accessors_count);
+    int index = accessors + 1;
+    for (auto* a = d.accessors; a != pos; ++a) index = cgltf_skip_json(tok.data(), index);
+    for (int i = 0; i < 2; ++i) {
+        const auto& t = tok[member(index, i ? "max" : "min")];
+        require(t.type == JSMN_ARRAY && t.size == 3);
+        out.bounds_start[i] = t.start;
+        out.bounds_length[i] = t.end - t.start;
+    }
+    out.json.assign(d.json, d.json_size);
+    const auto* bin = static_cast<const uint8_t*>(d.bin);
+    out.bin.assign(bin, bin + d.bin_size);
+    out.positions.resize(3 * pos->count);
+    std::memcpy(out.positions.data(), bin + out.position_offset, 12 * pos->count);
+}
+
+// The bundled cgltf exposes EXT_texture_webp as raw JSON. Resolve its image
+// index explicitly, since our own GLBs usually have no PNG fallback.
+const cgltf_image* texture_image(const cgltf_data& d, const cgltf_texture& tex) {
+    for (size_t i = 0; i < tex.extensions_count; ++i) {
+        const auto& e = tex.extensions[i];
+        if (std::strcmp(e.name, "EXT_texture_webp")) continue;
+#ifndef TRELLIS_HAVE_WEBP
+        if (tex.image) return tex.image;
+        throw std::runtime_error("WebP source material needs a build with TRELLIS_WEBP=ON");
+#else
+        jsmn_parser parser{};
+        const size_t len = std::strlen(e.data);
+        int n = jsmn_parse(&parser, e.data, len, nullptr, 0);
+        if (n < 3) throw std::runtime_error("invalid EXT_texture_webp");
+        std::vector<jsmntok_t> tokens(n);
+        jsmn_init(&parser);
+        if (jsmn_parse(&parser, e.data, len, tokens.data(), n) != n || tokens[0].type != JSMN_OBJECT)
+            throw std::runtime_error("invalid EXT_texture_webp");
+        for (int k = 1; k+1 < n; k = cgltf_skip_json(tokens.data(), k+1)) {
+            if (cgltf_json_strcmp(&tokens[k], (const uint8_t*)e.data, "source") != 0) continue;
+            const auto& t = tokens[k+1];
+            size_t index = 0;
+            auto r = std::from_chars(e.data+t.start, e.data+t.end, index);
+            if (t.type != JSMN_PRIMITIVE || r.ec != std::errc{} || r.ptr != e.data+t.end || index >= d.images_count)
+                throw std::runtime_error("invalid EXT_texture_webp source index");
+            return &d.images[index];
+        }
+        throw std::runtime_error("missing EXT_texture_webp source");
+#endif
+    }
+    return tex.image;
+}
+
+void decode_edit_image(const cgltf_data& d, const cgltf_texture_view& view, EditImage& out) {
+    if (!view.texture) return; // glTF defaults to a white texture
+    if (view.texcoord != 0 || view.has_transform)
+        throw std::runtime_error("--edit-local-texture needs untransformed TEXCOORD_0");
+    if (const auto* sampler = view.texture->sampler) {
+        out.wrap_s = sampler->wrap_s;
+        out.wrap_t = sampler->wrap_t;
+    }
+    const auto* image = texture_image(d, *view.texture);
+    const auto* buffer = image ? image->buffer_view : nullptr;
+    if (!buffer || buffer->size > INT_MAX || !buffer->size || buffer->offset > d.bin_size ||
+        buffer->size > d.bin_size - buffer->offset)
+        throw std::runtime_error("--edit-local-texture needs embedded GLB images");
+    const auto* bytes = cgltf_buffer_view_data(buffer);
+    const int size = (int)buffer->size;
+    int w = 0, h = 0, channels = 0;
+    const bool webp = size >= 12 && !std::memcmp(bytes,"RIFF",4) && !std::memcmp(bytes+8,"WEBP",4);
+    if (webp) {
+#ifdef TRELLIS_HAVE_WEBP
+        if (!WebPGetInfo(bytes, size, &w, &h)) throw std::runtime_error("invalid WebP image");
+#else
+        throw std::runtime_error("WebP source material needs a build with TRELLIS_WEBP=ON");
+#endif
+    } else if (!stbi_info_from_memory(bytes, size, &w, &h, &channels)) {
+        throw std::runtime_error("cannot read source image header");
+    }
+    if (w <= 0 || h <= 0 || (int64_t)w*h > 8192LL*8192)
+        throw std::runtime_error("source image exceeds 64 megapixels or has invalid dimensions");
+    out.width = w;
+    out.height = h;
+    const size_t count = (size_t)w*h*3;
+    if (webp) {
+#ifdef TRELLIS_HAVE_WEBP
+        out.rgb.resize(count);
+        if (!WebPDecodeRGBInto(bytes, size, out.rgb.data(), count, w*3))
+            throw std::runtime_error("cannot decode source WebP");
+#endif
+    } else {
+        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgb(
+            stbi_load_from_memory(bytes, size, &w, &h, &channels, 3), stbi_image_free);
+        if (!rgb || w != out.width || h != out.height) throw std::runtime_error("cannot decode source image");
+        out.rgb.assign(rgb.get(), rgb.get()+count);
+    }
+}
+
+void read_edit_material(const cgltf_data& d, const cgltf_primitive& prim, size_t count, EditMaterial& out) {
+    const auto* mat = prim.material;
+    if (!mat || !mat->has_pbr_metallic_roughness || mat->alpha_mode != cgltf_alpha_mode_opaque ||
+        mat->unlit || prim.targets_count || prim.has_draco_mesh_compression)
+        throw std::runtime_error("--edit-local-texture needs a static opaque metallic-roughness material");
+    const auto& pbr = mat->pbr_metallic_roughness;
+    const cgltf_accessor* uv = nullptr;
+    for (size_t i = 0; i < prim.attributes_count; ++i) {
+        const auto& a = prim.attributes[i];
+        if (a.type == cgltf_attribute_type_texcoord && a.index == 0) uv = a.data;
+        if (a.type == cgltf_attribute_type_color)
+            throw std::runtime_error("--edit-local-texture does not support vertex color factors");
+    }
+    out.uv.resize(count*2);
+    if (pbr.base_color_texture.texture || pbr.metallic_roughness_texture.texture) {
+        if (!uv || uv->count != count || uv->type != cgltf_type_vec2 ||
+            cgltf_accessor_unpack_floats(uv, out.uv.data(), out.uv.size()) != out.uv.size())
+            throw std::runtime_error("missing or invalid source TEXCOORD_0");
+        for (float x : out.uv)
+            if (!std::isfinite(x)) throw std::runtime_error("non-finite source UV");
+    }
+    auto factor = [](float x) {
+        if (!(x >= 0 && x <= 1)) throw std::runtime_error("invalid material factor");
+        return x;
+    };
+    for (int i = 0; i < 3; ++i) out.color[i] = factor(pbr.base_color_factor[i]);
+    out.metallic = factor(pbr.metallic_factor);
+    out.roughness = factor(pbr.roughness_factor);
+    decode_edit_image(d, pbr.base_color_texture, out.base);
+    decode_edit_image(d, pbr.metallic_roughness_texture, out.mr);
+}
+
+bool load_gltf(const std::string& path, Mesh& out, std::string& err, EditableGlb* original, EditMaterial* material, bool embedded_only) {
     cgltf_options opt{};
     cgltf_data* data = nullptr;
     cgltf_result r = cgltf_parse_file(&opt, path.c_str(), &data);
     if (r != cgltf_result_success) { err = "cannot parse glTF: " + path; return false; }
     struct Guard { cgltf_data* d; ~Guard() { cgltf_free(d); } } guard{data};
+    if ((material || original) && (!data->bin || data->buffers_count != 1 || data->buffers[0].uri)) {
+        err = material ? "--edit-local-texture requires a self-contained GLB" : "--edit-preserve requires a self-contained GLB";
+        return false;
+    }
+    if (embedded_only) {
+        for (size_t i = 0; i < data->buffers_count; ++i) {
+            const char* uri = data->buffers[i].uri;
+            if (uri && std::strncmp(uri,"data:",5)) {
+                err = "Upload a self-contained mesh without external buffers";
+                return false;
+            }
+        }
+    }
     r = cgltf_load_buffers(&opt, data, path.c_str());
     if (r != cgltf_result_success) { err = "cannot load glTF buffers: " + path; return false; }
     if (cgltf_validate(data) != cgltf_result_success) { err = "invalid glTF: " + path; return false; }
 
+    if (original) capture_glb(*data, *original);
+    if (material) {
+        if (data->skins_count || data->animations_count)
+            throw std::runtime_error("--edit-local-texture requires a static mesh");
+        *material = {};
+    }
     std::vector<float> verts;
     std::vector<int32_t> faces;
     for (cgltf_size ni = 0; ni < data->nodes_count; ++ni) {
@@ -51,6 +279,13 @@ bool load_gltf(const std::string& path, Mesh& out, std::string& err) {
             if (!pos || pos->count == 0) continue;
             const int64_t base = (int64_t)verts.size() / 3;
             if (base + (int64_t)pos->count > INT32_MAX) { err = "mesh too large"; return false; }
+            if (material) {
+                if (base) throw std::runtime_error("--edit-local-texture requires one triangle primitive");
+                read_edit_material(*data, *prim, pos->count, *material);
+                if (original && (prim->material->normal_texture.texture || prim->material->occlusion_texture.texture ||
+                                 prim->material->emissive_texture.texture || prim->material->double_sided))
+                    throw std::runtime_error("Exact replacement needs a single-sided GLB without normal, occlusion or emissive maps");
+            }
             std::vector<float> p(pos->count * 3);
             if (cgltf_accessor_unpack_floats(pos, p.data(), p.size()) != p.size()) {
                 err = "cannot read POSITION accessor"; return false;
@@ -293,7 +528,7 @@ bool load_ply(const std::string& path, Mesh& out, std::string& err) {
 
 }  // namespace
 
-bool load_mesh(const std::string& path, Mesh& out, std::string& err) {
+bool load_mesh(const std::string& path, Mesh& out, std::string& err, EditableGlb* original, EditMaterial* material, bool embedded_only) {
     char magic[4] = {0, 0, 0, 0};
     {
         FILE* f = std::fopen(path.c_str(), "rb");
@@ -304,7 +539,9 @@ bool load_mesh(const std::string& path, Mesh& out, std::string& err) {
     }
     const std::string ext = lower_ext(path);
     try {
-        if (std::memcmp(magic, "glTF", 4) == 0 || ext == "glb" || ext == "gltf") return load_gltf(path, out, err);
+        if (std::memcmp(magic, "glTF", 4) == 0 || ext == "glb" || ext == "gltf") return load_gltf(path, out, err, original, material, embedded_only);
+        if (material) { err = "--edit-local-texture requires a GLB"; return false; }
+        if (original) { err = "--edit-preserve requires a GLB"; return false; }
         if (ext == "obj") return load_obj(path, out, err);
         if (ext == "ply" || std::memcmp(magic, "ply\n", 4) == 0 || std::memcmp(magic, "ply\r", 4) == 0) return load_ply(path, out, err);
     } catch (const std::exception& e) {
@@ -313,6 +550,88 @@ bool load_mesh(const std::string& path, Mesh& out, std::string& err) {
     }
     err = "unsupported mesh format (expected .glb, .gltf, .obj or .ply): " + path;
     return false;
+}
+
+// A smooth offset can still fold a narrow triangle. Reduce only the offsets
+// involved, including all UV seam copies, then recheck their neighbours.
+static void limit_edit_folds(const std::vector<float>& source, std::vector<float>& edited,
+                             const std::vector<int32_t>& faces) {
+    using Point = std::array<float, 3>;
+    using Normal = std::array<double, 3>;
+    auto point = [&](size_t i) { return Point{source[i], source[i+1], source[i+2]}; };
+    auto normal = [&](const std::vector<float>& pos, size_t i) {
+        const float* a = pos.data() + 3u * faces[i];
+        const float* b = pos.data() + 3u * faces[i+1];
+        const float* c = pos.data() + 3u * faces[i+2];
+        Normal u, v;
+        for (int k = 0; k < 3; ++k) {
+            u[k] = double(b[k]) - a[k];
+            v[k] = double(c[k]) - a[k];
+        }
+        return Normal{u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]};
+    };
+    for (int pass = 0; pass <= 12; ++pass) {
+        std::set<Point> affected;
+        for (size_t i = 0; i < faces.size(); i += 3) {
+            const auto a = normal(source, i);
+            if (a == Normal{}) continue;
+            const auto b = normal(edited, i);
+            if (a[0]*b[0] + a[1]*b[1] + a[2]*b[2] > 0) continue;
+            for (int k = 0; k < 3; ++k) affected.insert(point(3u * faces[i+k]));
+        }
+        if (affected.empty()) return;
+        if (pass == 12) throw std::runtime_error("edit would fold a triangle. Adjust the edit region");
+        printf("[edit] reducing displacement at %zu positions to prevent folded triangles\n", affected.size());
+        for (size_t i = 0; i < source.size(); i += 3) {
+            if (!affected.count(point(i))) continue;
+            for (int k = 0; k < 3; ++k)
+                edited[i+k] = float((double(source[i+k]) + edited[i+k]) * 0.5);
+        }
+    }
+}
+
+void write_edited_glb(const std::string& path, EditableGlb& original,
+                      std::vector<float> positions, const std::vector<int32_t>& faces) {
+    if (positions.empty() || positions.size() != original.positions.size())
+        throw std::runtime_error("edited vertex count changed");
+    if (!std::all_of(positions.begin(), positions.end(), [](float x){ return std::isfinite(x); }))
+        throw std::runtime_error("non-finite edited positions");
+    limit_edit_folds(original.positions, positions, faces);
+    auto& bin = original.bin;
+    std::memcpy(bin.data() + original.position_offset, positions.data(), positions.size() * sizeof(float));
+    if (original.has_normals) {
+        auto normals = welded_normals_gltf(positions.data(), positions.size()/3, faces.data(), faces.size()/3);
+        for (size_t i = 0; i < positions.size(); i += 3)
+            if (!std::equal(positions.data()+i, positions.data()+i+3, original.positions.data()+i))
+                std::memcpy(bin.data() + original.normal_offset + i*4, normals.data()+i, 12);
+    }
+    std::string json = original.json;
+    // Replace the later span first so the earlier offset stays valid.
+    const int last = original.bounds_start[0] > original.bounds_start[1] ? 0 : 1;
+    for (int kind : {last, 1-last}) {
+        float bound[3] = {positions[0], positions[1], positions[2]};
+        for (size_t i = 0; i < positions.size(); ++i) {
+            float& b = bound[i % 3];
+            b = kind ? std::max(b, positions[i]) : std::min(b, positions[i]);
+        }
+        std::ostringstream s;
+        s.imbue(std::locale::classic());
+        s.precision(9);
+        s << '[' << bound[0] << ',' << bound[1] << ',' << bound[2] << ']';
+        json.replace(original.bounds_start[kind], original.bounds_length[kind], s.str());
+    }
+    while (json.size() % 4) json.push_back(' ');
+    const uint64_t bytes = 28ull + bin.size() + json.size();
+    if (bytes > UINT32_MAX) throw std::runtime_error("edited GLB too large");
+    const uint32_t header[] = {0x46546c67, 2, (uint32_t)bytes, (uint32_t)json.size(), 0x4e4f534a};
+    const uint32_t chunk[] = {(uint32_t)bin.size(), 0x004e4942};
+    std::ofstream out(path, std::ios::binary);
+    out.write((const char*)header, sizeof(header));
+    out.write(json.data(), json.size());
+    out.write((const char*)chunk, sizeof(chunk));
+    out.write((const char*)bin.data(), bin.size());
+    out.close();
+    if (!out) throw std::runtime_error("cannot write edited GLB: " + path);
 }
 
 bool normalize_mesh_trellis(Mesh& m, MeshNorm& norm) {

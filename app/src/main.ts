@@ -12,6 +12,8 @@ import { loadConfig } from "./config";
 import { renderSettings } from "./settings";
 import { all, clear as clearStore, del as removeRecord, get as getRecord, isEphemeral, newId, put } from "./store";
 import { isTauri, listen, saveBytes, saveToOutputDir } from "./tauri";
+import { Editor } from "./editor";
+import { setupPrint } from "./print";
 import { Viewer } from "./viewer";
 import {
   DEFAULT_PARAMS,
@@ -122,6 +124,19 @@ let targetMeshFile: File | null = null;
 let coarseMeshFile: File | null = null;
 let geomImageFile: File | null = null;
 let serverCaps: ServerCapabilities | null = null;
+const editor = new Editor(syncModeUI, msg => toast(msg,"err"));
+const editCurrent = $<HTMLButtonElement>("edit-current");
+let displayedInput: File | undefined;
+$("return-selection").onclick = () => $("edit-preview").click();
+editCurrent.onclick = () => {
+  if (!currentGlb) return;
+  const file = new File([currentGlb], currentName+".glb", {type:"model/gltf-binary"});
+  modelSelect.value = "edit";
+  syncModeUI();
+  editor.open(file, undefined, displayedInput);
+  $<HTMLElement>("edit-fields").scrollIntoView({block:"start"});
+  toast("Loaded the model. Choose a target image and check the highlighted area.");
+};
 
 function optPositiveNum(el: HTMLInputElement): number | undefined {
   const v = parseFloat(el.value);
@@ -142,7 +157,7 @@ function readParams(): GenParams {
   const temperature = blendInput.valueAsNumber;
   const texResRaw = texResSelect.value;
   const texRes: TexRes = texResRaw === "512" ? 512 : texResRaw === "1024" ? 1024 : "auto";
-  const texture = model === "texture-mesh" ? true : texSelect.value !== "off";
+  const texture = model === "edit" ? editor.textured || editor.preserve : model === "texture-mesh" || texSelect.value !== "off";
   const rGrid = parseInt(retopoGridSelect.value, 10);
   const rAtlas = parseInt(retopoAtlasSelect.value, 10);
   const rFirst = parseInt(retopoFirstInput.value, 10);
@@ -152,6 +167,7 @@ function readParams(): GenParams {
   const d3dMaxTokens = parseInt(d3dMaxTokensInput.value, 10);
   return {
     model,
+    edit: model === "edit" ? editor.snapshot() : undefined,
     resolution: (res === 512 || res === 1536 ? res : 1024) as Resolution,
     seed: isNaN(seed) ? DEFAULT_PARAMS.seed : seed,
     bgRemoval: ($("ctl-bg") as HTMLSelectElement).value as GenParams["bgRemoval"],
@@ -164,7 +180,7 @@ function readParams(): GenParams {
     fov: optPositiveNum(fovInput),
     meshScale: optPositiveNum(meshScaleInput),
     extendPixel: optNonNegInt(extendPixelInput),
-    retopo: texture && retopoCheck.checked,
+    retopo: model !== "edit" && texture && retopoCheck.checked,
     retopoGrid: (rGrid === 1024 || rGrid === 1536 ? rGrid : 512) as Resolution,
     retopoFirstFaces: isNaN(rFirst) || rFirst < 0 ? 0 : rFirst,
     retopoFinalFaces: isNaN(rFinal) || rFinal <= 0 ? 50000 : rFinal,
@@ -209,11 +225,14 @@ function applyParams(p: GenRecord["params"]): void {
 
 function syncModeUI(): void {
   const mode = (modelSelect.value || "trellis") as ModelMode;
-  const isTrellis = mode === "trellis";
+  const editing = mode === "edit";
+  const isTrellis = mode === "trellis" || editing;
+  $("return-selection").classList.toggle("hidden", !editing || !currentGlb || $<HTMLButtonElement>("edit-preview").disabled);
+  editor.sync(editing, serverCaps, +resSelect.value, !!currentGlb);
   const isD3D = mode === "direct3d";
   const isPixal = mode === "pixal3d";
   const isTexMesh = mode === "texture-mesh";
-  const textured = isTexMesh ? true : texSelect.value !== "off";
+  const textured = editing ? editor.textured : isTexMesh || texSelect.value !== "off";
 
   viewsEl.classList.toggle("hidden", !isTrellis);
   mvAdv.classList.toggle("hidden", !isTrellis || extraViews.length === 0);
@@ -221,9 +240,9 @@ function syncModeUI(): void {
   targetMeshWrap.classList.toggle("hidden", !isTexMesh);
   d3dWrap.classList.toggle("hidden", !isD3D);
   pixal3dWrap.classList.toggle("hidden", !isPixal);
-  texWrap.classList.toggle("hidden", isTexMesh);
+  texWrap.classList.toggle("hidden", isTexMesh || editing);
   texOpts.classList.toggle("hidden", !textured);
-  retopoSection.classList.toggle("hidden", !textured);
+  retopoSection.classList.toggle("hidden", !textured || editing);
   resLabel.textContent = isTexMesh ? "Remesh resolution" : "Resolution";
 
   const retopoAvailable = serverCaps?.retopo !== false;
@@ -258,7 +277,9 @@ function syncModeUI(): void {
   modelHint.textContent = hint;
   modelHint.classList.toggle("hidden", !hint);
 
-  if (isTexMesh) {
+  if (editing) {
+    generateBtn.textContent = "Apply edit";
+  } else if (isTexMesh) {
     generateBtn.textContent = "Texture Mesh";
   } else if (isTrellis && extraViews.length > 0) {
     generateBtn.textContent = `Generate 3D · ${extraViews.length + 1} views`;
@@ -528,7 +549,7 @@ function fmtElapsed(ms: number): string {
 
 function updateGenerateEnabled(): void {
   const mode = (modelSelect.value || "trellis") as ModelMode;
-  const needMesh = mode === "texture-mesh" && !targetMeshFile;
+  const needMesh = mode === "edit" ? !editor.ready : mode === "texture-mesh" && !targetMeshFile;
   generateBtn.disabled = !(serverOnline && inputImage && !needMesh && !generating);
 }
 
@@ -635,10 +656,13 @@ async function finishRecord(rec: GenRecord, glb: Blob): Promise<void> {
     return;
   }
   toast(savedPath ? `Saved to ${savedPath}` : "Generation complete", "ok");
+  editor.show(false);
   currentGlb = glb;
   currentName = stem;
   activeId = rec.id;
+  displayedInput = new File([rec.input],rec.name,{type:rec.input.type});
   setViewerTools(true);
+  syncModeUI();
   viewerCaption.textContent =
     `${rec.params.resolution}${viewsLabel(nViews)} · seed ${rec.params.seed} · ${(glb.size / 1e6).toFixed(1)} MB`;
   await refreshGallery();
@@ -658,13 +682,13 @@ async function finishRecord(rec: GenRecord, glb: Blob): Promise<void> {
 }
 
 async function doGenerate(): Promise<void> {
-  if (!inputImage || generating) return;
+  if (!inputImage || generating || generateBtn.disabled) return;
   const params = readParams();
   if (params.model === "texture-mesh" && !targetMeshFile) {
     toast("Select a target mesh (.glb, .gltf, .obj, or .ply) to texture.", "err");
     return;
   }
-  const views = (params.model ?? "trellis") === "trellis" ? extraViews.map((v) => ({ ...v })) : [];
+  const views = params.model === "edit" || (params.model ?? "trellis") === "trellis" ? extraViews.map((v) => ({ ...v })) : [];
   const extra = {
     textureMesh: targetMeshFile,
     coarseMesh: coarseMeshFile,
@@ -753,7 +777,9 @@ geomImgClear.addEventListener("click", () => {
 });
 
 // ---- viewer tools ----
+setupPrint(() => ({ glb: currentGlb, name: currentName, supported: !!serverCaps?.print_mesh }));
 function setViewerTools(on: boolean): void {
+  editCurrent.disabled = !on;
   resetViewBtn.disabled = !on;
   saveGlbBtn.disabled = !on;
 }
@@ -779,6 +805,7 @@ async function loadRecord(id: string): Promise<void> {
     return;
   }
   if (generating) browsedAway = true;
+  editor.show(false);
   try {
     await viewer.load(rec.glb);
   } catch (e) {
@@ -791,12 +818,16 @@ async function loadRecord(id: string): Promise<void> {
   inputPreview.classList.remove("hidden");
   dropHint.classList.add("hidden");
   applyParams(rec.params);
+  if (rec.params.edit) editor.open(rec.params.edit.mesh,rec.params.edit);
+  editor.show(false);
   extraViews = (rec.views ?? []).map((v) => ({ ...v }));
   renderViews();
   currentGlb = rec.glb;
   currentName = rec.name.replace(/\.[^.]+$/, "") || "model";
   activeId = rec.id;
+  displayedInput = new File([rec.input],rec.name,{type:rec.input.type});
   setViewerTools(true);
+  syncModeUI();
   viewerCaption.textContent =
     `${rec.name} · ${rec.params.resolution}${viewsLabel(rec.views?.length ?? 0)} · seed ${rec.params.seed}`;
   updateGenerateEnabled();

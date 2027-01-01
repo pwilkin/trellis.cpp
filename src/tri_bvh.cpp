@@ -97,9 +97,9 @@ TriBvh TriBvh::build(const float* verts, int64_t V, const int32_t* faces, int64_
         const double work_gib = ((double)node_need * sizeof(Node) +
                                  (double)F * sizeof(int32_t) +
                                  (double)F * 3.0 * sizeof(float)) / (1024.0*1024.0*1024.0);
-        printf("  [bvh-mem] F=%lld nodes=%zu build-working~%.2f GiB\n",
+        fprintf(stderr, "  [bvh-mem] F=%lld nodes=%zu build-working~%.2f GiB\n",
                (long long)F, node_need, work_gib);
-        fflush(stdout);
+        fflush(stderr);
     }
 
     struct Span { int32_t node, begin, end; };
@@ -144,6 +144,33 @@ TriBvh TriBvh::build(const float* verts, int64_t V, const int32_t* faces, int64_
         stack.push_back({lc + 1, mid, s.end});
     }
     return t;
+}
+
+void TriBvh::refit(const float* verts) {
+    verts_ = verts;
+    // Build allocates children after their parent.
+    for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it) {
+        Node& node = *it;
+        if (!node.count) {
+            const auto& a = nodes_[node.left];
+            const auto& b = nodes_[node.left + 1];
+            for (int k = 0; k < 3; ++k) {
+                node.bmin[k] = std::min(a.bmin[k], b.bmin[k]);
+                node.bmax[k] = std::max(a.bmax[k], b.bmax[k]);
+            }
+            continue;
+        }
+        for (int i = 0; i < node.count; ++i) {
+            const auto* tri = faces_ + 3 * prim_[node.left + i];
+            for (int j = 0; j < 3; ++j) {
+                const auto* v = verts_ + 3 * tri[j];
+                for (int k = 0; k < 3; ++k) {
+                    node.bmin[k] = (i || j) ? std::min(node.bmin[k], v[k]) : v[k];
+                    node.bmax[k] = (i || j) ? std::max(node.bmax[k], v[k]) : v[k];
+                }
+            }
+        }
+    }
 }
 
 TriBvh::Hit TriBvh::closest(const float p[3], float max_dist) const {

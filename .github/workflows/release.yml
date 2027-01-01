@@ -8,7 +8,7 @@ on:
       release_tag:
         description: "Release tag to attach binaries to (e.g. v0.9.0)"
         required: true
-        default: "v0.9.1"
+        default: "v0.9.0"
       verify_windows_retopo:
         description: "Build and smoke-test optional Windows retopology without uploading assets"
         type: boolean
@@ -228,8 +228,8 @@ jobs:
             FLAGS="$FLAGS -DGGML_OPENMP=OFF"
           fi
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release $FLAGS ${SPIRV_HEADERS_ROOT:+-DCMAKE_PREFIX_PATH=$SPIRV_HEADERS_ROOT}
-          # Ship both the resident HTTP server and the one-shot CLI (issue #15).
-          cmake --build build --target trellis-server trellis-cli -j
+          # Include both print entry points in each runtime bundle.
+          cmake --build build --target trellis-server trellis-cli trellis-print -j
 
       - name: Package
         shell: bash
@@ -241,6 +241,7 @@ jobs:
           if [ "${{ matrix.os }}" = "windows" ]; then
             cp "$BIN_DIR/trellis-server.exe" dist/
             cp "$BIN_DIR/trellis-cli.exe" dist/
+            cp "$BIN_DIR/trellis-print.exe" dist/
             cp "$BIN_DIR"/*.dll dist/ 2>/dev/null || true
             if [ "${{ matrix.backend }}" = "cuda" ]; then
               # $CUDA_PATH is a Windows path (backslashes/spaces) that breaks bash
@@ -263,6 +264,7 @@ jobs:
           else
             cp "$BIN_DIR/trellis-server" dist/
             cp "$BIN_DIR/trellis-cli" dist/
+            cp "$BIN_DIR/trellis-print" dist/
             cp -P "$BIN_DIR"/libggml*.so* dist/ 2>/dev/null || true
             # The ROCm runtime comes from the shared TheRock SDK that Lemonade
             # installs per the user's gfx arch (via LD_LIBRARY_PATH), not bundled

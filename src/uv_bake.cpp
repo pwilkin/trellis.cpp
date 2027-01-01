@@ -1,4 +1,5 @@
 #include "uv_bake.h"
+#include "edit_material.h"
 #include "voxel_pbr_sampler.h"
 #include "xatlas.h"
 #include "meshoptimizer.h"
@@ -806,7 +807,7 @@ BakedMesh uv_chart_project(const std::vector<float>& verts, int V, const std::ve
     std::vector<uint8_t> mask((size_t)T*T, 0);
     std::vector<float> zbuf((size_t)T*T, -1e30f);
     std::vector<int32_t> owner;
-    if (nsrc && nsrc->ok()) owner.assign((size_t)T*T, -1);
+    if ((nsrc && nsrc->ok()) || (vox && vox->edit)) owner.assign((size_t)T*T, -1);
     std::vector<int> fc2((size_t)Fo);
     { int fo = 0; for (size_t c = 0; c < charts.size(); ++c) for (size_t i = 0; i < charts[c].size(); ++i) fc2[fo++] = (int)c; }
     auto u8 = [](float x){ x = x*255.f; return (uint8_t)(x < 0 ? 0 : (x > 255 ? 255 : x)); };
@@ -849,7 +850,8 @@ BakedMesh uv_chart_project(const std::vector<float>& verts, int V, const std::ve
             if (!owner.empty()) owner[t]=f;
         }
     }
-    if (!owner.empty()) bake_normals(out, owner, *nsrc);
+    if (vox && vox->edit) transfer_edit_material(out, owner, *vox->edit);
+    if (nsrc && nsrc->ok()) bake_normals(out, owner, *nsrc);
     dilate_full(out.base, out.mr, mask, T);
     printf("  uv_chart_project: atlas %dx%d, charts=%zu, Vo=%zu Fo=%d (scale %.1f tex/unit)\n",
            T, T, charts.size(), out.verts.size()/3, Fo, scale);
@@ -1363,7 +1365,7 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     out.mr.assign((size_t)T * T * 4, 0);
     std::vector<uint8_t> mask((size_t)T * T, 0);
     std::vector<int32_t> owner;
-    if (nsrc && nsrc->ok()) owner.assign((size_t)T * T, -1);
+    if ((nsrc && nsrc->ok()) || (vox && vox->edit)) owner.assign((size_t)T * T, -1);
     auto u8 = [](float v){ v = v*255.f; return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); };
     for (int f = 0; f < FoAll; ++f) {
         int idx[3] = { (int)out.faces[3*f], (int)out.faces[3*f+1], (int)out.faces[3*f+2] };
@@ -1403,7 +1405,8 @@ BakedMesh uv_bake(const std::vector<float>& verts, int V, const std::vector<int3
     }
     xatlas::Destroy(atlas);
 
-    if (!owner.empty()) bake_normals(out, owner, *nsrc);
+    if (vox && vox->edit) transfer_edit_material(out, owner, *vox->edit);
+    if (nsrc && nsrc->ok()) bake_normals(out, owner, *nsrc);
     telea_inpaint(out.base, out.mr, mask, T, 3, 1);
     printf("  uv_bake: atlas %dx%d (xatlas %dx%d), Vo=%zu Fo=%d\n", T, T, W, H, out.verts.size()/3, FoAll);
     fflush(stdout);
@@ -1578,7 +1581,7 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
     std::vector<uint8_t> mask((size_t)T*T,0);
     std::vector<float> zbuf((size_t)T*T, -1e30f);
     std::vector<int32_t> owner;
-    if (nsrc && nsrc->ok()) owner.assign((size_t)T*T, -1);
+    if ((nsrc && nsrc->ok()) || (vox && vox->edit)) owner.assign((size_t)T*T, -1);
     std::vector<int> fgroup((size_t)Fo);
     { int fo = 0; for (int g = 0; g < NB; ++g) for (size_t i = 0; i < bfaces[g].size(); ++i) fgroup[fo++] = g; }
     auto u8 = [](float v){ v=v*255.f; return (uint8_t)(v<0?0:(v>255?255:v)); };
@@ -1622,7 +1625,8 @@ BakedMesh uv_box_project(const std::vector<float>& verts, int V, const std::vect
             if (!owner.empty()) owner[t]=f;
         }
     }
-    if (!owner.empty()) bake_normals(out, owner, *nsrc);
+    if (vox && vox->edit) transfer_edit_material(out, owner, *vox->edit);
+    if (nsrc && nsrc->ok()) bake_normals(out, owner, *nsrc);
     // 5) seam dilation
     dilate_full(out.base, out.mr, mask, T);
     printf("  uv_box_project: atlas %dx%d, Vo=%d Fo=%d (6 planes, %d re-bucketed, %d occluded-layer)\n",

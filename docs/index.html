@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local image to 3D · trellis.cpp</title>
+<meta name="description" content="Generate, edit, texture and prepare 3D models for printing with trellis.cpp.">
+<link rel="stylesheet" href="site/styles.css">
+<script defer src="site/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap bar">
+<a class="brand" href="index.html"><svg viewBox="0 0 36 38" aria-hidden="true"><path d="M18 2 34 11V28L18 36 2 28V11Z M2 11 18 20 34 11 M18 20V36 M10 7 26 15V32 M26 7 10 15V32 M2 19 18 28 34 19" fill="none" stroke="currentColor" stroke-width="2"/></svg>trellis.cpp</a>
+<nav aria-label="Main"><a href="index.html" aria-current="page">Overview</a><a href="install.html">Install</a><a href="cli.html">CLI</a><a href="server.html">Server API</a></nav><a class="git" href="https://github.com/pwilkin/trellis.cpp">GitHub ↗</a>
+</div></header>
+<main id="main" class="wrap">
+
+<section class="hero">
+<div><div class="label">Native C++ &nbsp; / &nbsp; GGML &nbsp; / &nbsp; 0.9.0</div>
+<h1>From image <br>to <em>3D model.</em></h1>
+<p>Build a textured mesh on your own machine. Edit one part, keep the rest and prepare a separate copy for printing.</p>
+<div class="actions"><a class="btn" href="install.html">Get started →</a><a class="btn alt" href="cli.html">CLI reference</a></div>
+</div>
+<div class="gallery">
+<div class="switch" hidden><button aria-pressed="true">Studio</button><button aria-pressed="false">Selection</button><button aria-pressed="false">Thin walls</button><button aria-pressed="false">Displacement</button><button aria-pressed="false">Cutaway</button></div>
+<figure><a href="site/studio.png" target="_blank" rel="noopener"><img src="site/studio.png" alt="The showcase knight in Studio. Rotate the model, check its materials or reopen it from the gallery."></a><figcaption>The showcase knight in Studio. Rotate the model, check its materials or reopen it from the gallery. <a href="site/studio.png">Full size ↗</a></figcaption></figure>
+<figure><a href="site/select.png" target="_blank" rel="noopener"><img src="site/select.png" alt="The orange mask isolates the helmet. The sword and shoulders stay outside the replacement." loading="lazy"></a><figcaption>The orange mask isolates the helmet. The sword and shoulders stay outside the replacement. <a href="site/select.png">Full size ↗</a></figcaption></figure>
+<figure><a href="site/thickness.png" target="_blank" rel="noopener"><img src="site/thickness.png" alt="The wall check found 145 faces below 1.2 mm on this 120 mm print. Select a connected area or inspect each marker." loading="lazy"></a><figcaption>The wall check found 145 faces below 1.2 mm on this 120 mm print. Select a connected area or inspect each marker. <a href="site/thickness.png">Full size ↗</a></figcaption></figure>
+<figure><a href="site/shift.png" target="_blank" rel="noopener"><img src="site/shift.png" alt="Automatic reinforcement reduced the count from 145 to 42 flagged faces. The largest vertex shift was 0.210 mm." loading="lazy"></a><figcaption>Automatic reinforcement reduced the count from 145 to 42 flagged faces. The largest vertex shift was 0.210 mm. <a href="site/shift.png">Full size ↗</a></figcaption></figure>
+<figure><a href="site/cut.png" target="_blank" rel="noopener"><img src="site/cut.png" alt="A section through the point of greatest movement reveals where reinforcement changed the surface." loading="lazy"></a><figcaption>A section through the point of greatest movement reveals where reinforcement changed the surface. <a href="site/cut.png">Full size ↗</a></figcaption></figure>
+
+</div></section>
+<div class="strip"><b>Compute</b> CPU <span>Vulkan</span> CUDA <span>ROCm</span> Metal <span>Qualcomm HTP</span></div>
+<section class="features"><div class="label">Workflow</div><h2>What can you work with?</h2>
+<div class="cards"><article><small>01</small><h3>One image or twelve</h3><p>Start with a PNG or JPEG. Keep existing alpha, run BiRefNet or threshold a white background. Combine front, back and side views with camera angles and stage controls. Use a fixed seed to compare settings.</p><a href="cli.html#views">View controls →</a></article><article><small>02</small><h3>Three model families</h3><p>Choose TRELLIS.2 for single or multiple views at 512, 1024 or 1536. Pixal3D projects a single image with camera controls. Direct3D-V3 refines a coarse shape and can use a separate image for geometry.</p><a href="cli.html#models">Model settings →</a></article><article><small>03</small><h3>An existing mesh</h3><p>Refine a rough shape while restoring its scale and position, or texture it directly. Paint, erase, isolate a part or load a mask. Blend the edge and reuse the original view with inversion and attention reuse.</p><a href="cli.html#edit">Editing options →</a></article><article><small>04</small><h3>Materials and topology</h3><p>Export geometry alone or bake base color, metallic and roughness into a GLB. Choose xatlas or box UVs, face count, PNG or WebP and optional normals. A separate build adds quad retopology and atlas baking.</p><a href="cli.html#export">Export settings →</a></article><article><small>05</small><h3>A print copy</h3><p>Close small gaps, fill cavities and optionally keep the largest component. Check walls on the final surface, inspect a cutaway, compare reinforcement strengths and save an STL alongside your GLB.</p><a href="cli.html#print">Print options →</a></article><article><small>06</small><h3>Local automation</h3><p>Run a single command or leave the server running. Check installed models, queue jobs, poll progress and fetch results. Studio uses the same server in the browser and the desktop app.</p><a href="server.html">HTTP endpoints →</a></article></div></section>
+<section class="split"><div><div class="label">Studio &nbsp; / &nbsp; Edit</div><h2>Change the helmet.<br>Keep the armor.</h2>
+<p>Open a gallery result or load a mesh. Add a target image of the whole object. Select the top quarter, choose <b>Isolate part</b> and click the helmet.</p>
+<p><b>Deform</b> keeps topology, UVs and materials. <b>Replace part</b> repairs the new geometry and joins it to the original triangles. A difficult seam may require a wider selection. Choose regeneration for a new surface, with local color transfer, new textures or plain geometry.</p>
+<a href="https://github.com/pwilkin/trellis.cpp/blob/main/docs/spec/32-localized-edit.md">Read the editing guide ↗</a></div><figure><a href="site/select.png" target="_blank" rel="noopener"><img src="site/select.png" alt="The orange mask isolates the helmet. The sword and shoulders stay outside the replacement." loading="lazy"></a><figcaption>The orange mask isolates the helmet. The sword and shoulders stay outside the replacement. <a href="site/select.png">Full size ↗</a></figcaption></figure>
+</section>
+<section class="split"><div><div class="label">Studio &nbsp; / &nbsp; Print</div><h2>How much moved?</h2>
+<p>Switch between the prepared STL and the reinforced version at the same camera angle. Drag the strength slider or let Studio pick a strength for each region. Review displacement, undo the adjustment or export the result.</p>
+<p>Wall checks sample the surface and can miss thin features. Inspect the layers in a slicer before printing.</p><a href="server.html#print">Download measurements through the API →</a></div><figure><a href="site/shift.png" target="_blank" rel="noopener"><img src="site/shift.png" alt="Automatic reinforcement reduced the count from 145 to 42 flagged faces. The largest vertex shift was 0.210 mm." loading="lazy"></a><figcaption>Automatic reinforcement reduced the count from 145 to 42 flagged faces. The largest vertex shift was 0.210 mm. <a href="site/shift.png">Full size ↗</a></figcaption></figure>
+</section>
+<section class="split"><div><div class="label">Command line</div><h2>Start with a file.</h2><p>The native pipeline runs without Python. You can also create input images with <a href="https://github.com/leejet/stable-diffusion.cpp">stable-diffusion.cpp</a>. Use the <a href="https://github.com/pwilkin/trellis.cpp#tools">project tools</a> to replay postprocessing, measure meshes and render previews.</p><a href="https://github.com/pwilkin/trellis.cpp/tree/main/assets/showcase">Browse sample images and GLBs ↗</a></div>
+<div><pre><code>trellis-cli front.png knight.glb --res 512 --seed 42</code></pre>
+<pre><code>trellis-cli print knight.glb knight.stl --preserve-detail</code></pre>
+</div></section>
+</main>
+<footer class="wrap"><b>trellis.cpp &nbsp; / &nbsp; 0.9.0</b><a href="https://github.com/pwilkin/trellis.cpp/releases">Releases ↗</a><a href="https://github.com/pwilkin/trellis.cpp/tree/main/docs/spec">Specifications ↗</a><a href="#main">Back to top ↑</a></footer>
+</body></html>

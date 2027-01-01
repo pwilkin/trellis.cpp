@@ -21,6 +21,7 @@ struct BakedMesh {
 };
 
 class TriBvh;
+struct MaterialSource;
 
 // Dense high-poly surface to bake a tangent-space normal map from: the narrow-band
 // remeshed shell (watertight, smooth) and a BVH over it. Each shaded texel takes the
@@ -48,6 +49,7 @@ struct VoxelPbr {
     const std::vector<float>* feats = nullptr;
     int res = 0;
     const TriBvh* snap = nullptr;
+    const MaterialSource* edit = nullptr; // optional local transfer before atlas padding
     bool ok() const { return coords && feats && res > 0 && !coords->empty(); }
 };
 

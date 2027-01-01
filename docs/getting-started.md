@@ -5,9 +5,13 @@ reconstruction locally (via `trellis.cpp`) and previews the result in an
 interactive 3D viewer. This guide gets a brand-new machine from zero to a
 generated `.glb`.
 
+For a source build, browser setup and a first print without weights, see the
+[0.9.0 install guide](https://pwilkin.github.io/trellis.cpp/install.html).
+The desktop commands below follow the latest published binary release.
+
 ## One-command install
 
-The installer auto-detects your GPU runtime (**CUDA → ROCm → Vulkan** fallback),
+The installer selects CUDA or Vulkan automatically (choose ROCm explicitly),
 downloads the matching `trellis-server` build plus the ~16.5 GB of model weights,
 installs the desktop app, and writes the config the app reads on launch.
 
@@ -78,6 +82,12 @@ Examples:
 5. Every result is saved to a local **gallery** (IndexedDB) — click a thumbnail to
    reload it, even after restarting the app.
 
+## Edit an existing model
+
+Select **Edit existing mesh** or click **Edit this model** on a gallery result. Give Studio the full target image, then select the area to change. The orange area is editable. Use **Isolate part** to keep one highlighted surface, then refine the mask with **Paint** and **Erase**. Click **Apply edit**.
+
+For small changes, **Deform** keeps the mesh's topology and images. For larger changes, **Replace part · lock outside mesh** can create new geometry while keeping the original triangles outside the selection. Leave room inside the selection for the join. Use the local material option with a single opaque GLB material. The [editing guide](spec/32-localized-edit.md) covers supported formats, source inversion, masks and examples. Editing needs a matching server build and `shape_enc.gguf` in the models directory.
+
 ## No app? Use it in a browser
 
 The UI is a plain web bundle, so you can skip the desktop app entirely:
@@ -143,3 +153,9 @@ plus its full stdout/stderr — attach the newest file to a bug report.
   open **Settings** and point it at your models directory.
 - **ROCm server won't start** — install the gfx-matched TheRock ROCm runtime, or
   switch to Vulkan (`--backend vulkan`).
+
+## Export a print copy
+
+Choose [Prepare for printing…](spec/32-localized-edit.md#prepare-for-printing) beside **Save GLB…**. Use the current result or choose a GLB or OBJ. Enter the height and wall warning threshold in millimetres. Click **Prepare STL**, check the measurements and save the STL. The exporter rebuilds the whole surface, including enclosed cavities. Inspect details and supports in your slicer. The textured GLB remains available separately.
+
+Select **Thin areas only** to add material near weak spots. Choose **Moderate** smoothing to reduce grid steps. After smoothing, Studio measures the surface and uses any remaining warnings to thicken those spots. Check the final warning count and inspect the STL in your slicer.

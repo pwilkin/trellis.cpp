@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Installation · trellis.cpp</title>
+<meta name="description" content="Install the desktop app or build the CLI, HTTP server and browser UI.">
+<link rel="stylesheet" href="site/styles.css">
+<script defer src="site/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap bar">
+<a class="brand" href="index.html"><svg viewBox="0 0 36 38" aria-hidden="true"><path d="M18 2 34 11V28L18 36 2 28V11Z M2 11 18 20 34 11 M18 20V36 M10 7 26 15V32 M26 7 10 15V32 M2 19 18 28 34 19" fill="none" stroke="currentColor" stroke-width="2"/></svg>trellis.cpp</a>
+<nav aria-label="Main"><a href="index.html">Overview</a><a href="install.html" aria-current="page">Install</a><a href="cli.html">CLI</a><a href="server.html">Server API</a></nav><a class="git" href="https://github.com/pwilkin/trellis.cpp">GitHub ↗</a>
+</div></header>
+<main id="main" class="wrap">
+<div class="lead"><div class="label">Get started &nbsp; / &nbsp; 0.9.0</div><h1>Install trellis.cpp</h1><p>Choose a desktop package or build from source. You can try the print tools before downloading any models.</p></div>
+<div class="actions"><a class="btn" href="install.sh" download>Download install.sh ↓</a><a href="#source">Linux source instructions →</a></div><div class="layout"><aside><nav aria-label="On this page"><a href="#desktop">Desktop packages</a><a href="#source">Build on Linux</a><a href="#gpu">Choose a backend</a><a href="#check">First run without models</a><a href="#weights">Install model weights</a><a href="#web">Run Studio in a browser</a><a href="#manual">Other platforms</a><a href="#fix">Troubleshooting</a></nav></aside><div class="content">
+<section id="desktop"><h2>Desktop packages</h2>
+<p>For Linux x86-64 or Windows x64, choose the desktop installer for the <a href="https://github.com/pwilkin/trellis.cpp/releases/latest">latest published binaries</a>. Check the release number first. If the packages predate 0.9.0, use the source instructions below for editing and printing.</p>
+<h3>Linux</h3><pre><code>curl -fsSLo studio.sh https://raw.githubusercontent.com/pwilkin/trellis.cpp/main/install/install.sh
+less studio.sh
+bash studio.sh</code></pre>
+<h3>Windows PowerShell</h3><pre><code>Invoke-WebRequest https://raw.githubusercontent.com/pwilkin/trellis.cpp/main/install/install.ps1 -OutFile studio.ps1
+Get-Content .\studio.ps1
+.\studio.ps1</code></pre>
+<p>These scripts download the server, Studio and weights. Launch the AppImage or the installed Windows app. Open Settings to change the model directory, device or port. Use a current GPU driver. On Linux the script chooses CUDA for supported NVIDIA devices and Vulkan otherwise. A forced ROCm bundle needs a matching TheRock runtime.</p><table><tbody>
+<tr><th scope="row"><code>--backend / -Backend</code></th><td>Force vulkan, cuda, cuda12 (legacy NVIDIA) or rocm.</td></tr>
+<tr><th scope="row"><code>--dest / -Dest</code></th><td>Installation directory. Choose a writable location.</td></tr>
+<tr><th scope="row"><code>--models-dir / -ModelsDir</code></th><td>Weight directory. Use a separate directory for each precision.</td></tr>
+<tr><th scope="row"><code>--quant / -Quant</code></th><td>Omit for full weights, or select q8 or q4 for smaller downloads.</td></tr>
+<tr><th scope="row"><code>--skip-models / -SkipModels</code></th><td>Use existing weights or configure them later.</td></tr>
+<tr><th scope="row"><code>--skip-app / -SkipApp</code></th><td>Get the runtime without the desktop app.</td></tr>
+<tr><th scope="row"><code>--port / -Port</code></th><td>Server port. Default 8080.</td></tr>
+<tr><th scope="row"><code>--gpu / -Gpu</code></th><td>GPU index. Default 0.</td></tr>
+<tr><th scope="row"><code>-y, --yes / -Yes</code></th><td>Skip the confirmation prompt.</td></tr>
+<tr><th scope="row"><code>-h, --help</code></th><td>Show Linux desktop installer options.</td></tr>
+</tbody></table>
+</section>
+<section id="source"><h2>Build on Linux</h2>
+<p>Start here for the current CLI, server and browser UI. Install a C++17 compiler, Git, CMake 3.18 or newer, Ninja and curl. For the browser, add Node.js 22 with npm and a static file server such as Python 3. The native tools run without Python. Git and CMake download GGML and libwebp.</p>
+<h3>Debian or Ubuntu prerequisites</h3><pre><code>sudo apt install build-essential git cmake ninja-build curl python3</code></pre>
+<p>Install Node.js 22 separately if you want Studio. Download and inspect the <a href="install.sh" download>source installer</a>. It builds under <code>~/.local/opt/trellis.cpp</code> without sudo, shell changes or weights.</p><pre><code>curl -fsSLo install.sh https://pwilkin.github.io/trellis.cpp/install.sh
+less install.sh
+bash install.sh --backend cpu --web</code></pre>
+<table><tbody>
+<tr><th scope="row"><code>--backend NAME</code></th><td>cpu (default), vulkan, cuda or rocm. See toolkit requirements below.</td></tr>
+<tr><th scope="row"><code>--web</code></th><td>Run npm ci and npm run build in app. Omit for native tools only.</td></tr>
+<tr><th scope="row"><code>--prefix DIR</code></th><td>Parent directory for source and per-backend builds.</td></tr>
+<tr><th scope="row"><code>--source DIR</code></th><td>Use an existing recursive checkout instead of cloning main. Required to reuse the checkout on the next run.</td></tr>
+<tr><th scope="row"><code>--jobs N</code></th><td>Concurrent build tasks. Default 4. Use 1 or 2 if the compiler runs out of memory.</td></tr>
+<tr><th scope="row"><code>--</code></th><td>Pass remaining arguments to CMake.</td></tr>
+<tr><th scope="row"><code>-h, --help</code></th><td>List source installer options.</td></tr>
+</tbody></table>
+</section>
+<section id="gpu"><h2>Choose a backend</h2>
+<table><tbody>
+<tr><th scope="row"><code>CPU</code></th><td>No GPU toolkit. Use this to test the print workflow. Neural generation can be slow.</td></tr>
+<tr><th scope="row"><code>Vulkan</code></th><td>Install the Vulkan SDK with glslc and SPIRV-Headers, plus a working device driver. On Ubuntu try libvulkan-dev glslc spirv-headers.</td></tr>
+<tr><th scope="row"><code>CUDA</code></th><td>Install a compatible NVIDIA driver and CUDA toolkit with nvcc. Pass -DCMAKE_CUDA_ARCHITECTURES=86 after -- for an SM 86 GPU. Substitute your compute capability.</td></tr>
+<tr><th scope="row"><code>ROCm</code></th><td>Install AMD ROCm with HIP, clang and rocBLAS. Use the target for your GPU. The example uses gfx1151 and disables graph capture.</td></tr>
+</tbody></table>
+<pre><code>bash install.sh --backend rocm --web -- -DCMAKE_PREFIX_PATH=/opt/rocm -DGPU_TARGETS=gfx1151 -DGGML_HIP_GRAPHS=OFF</code></pre>
+<p>Choose one backend per build directory. If you already built for CPU, add <code>--source "$HOME/.local/opt/trellis.cpp/source"</code>. For optional quads, add <code>-- -DTRELLIS_RETOPO_MATCHING=ON -DTRELLIS_RETOPO_COLLISION=ON</code> and build the <code>trellis-retopo-atlas</code> target as well.</p></section>
+<section id="check"><h2>First run without models</h2>
+<p>For the Linux source build, replace cpu with your backend below. Keep this terminal open for the next steps. Test with the included knight. The command writes a separate STL in the current directory and prints JSON statistics.</p><pre><code>ROOT=&quot;$HOME/.local/opt/trellis.cpp&quot;
+BIN=&quot;$ROOT/cpu&quot;
+&quot;$BIN/trellis-cli&quot; --help
+&quot;$BIN/trellis-cli&quot; print &quot;$ROOT/source/assets/showcase/knight/knight.glb&quot; knight.stl --grid 128</code></pre>
+</section>
+<section id="weights"><h2>Install model weights</h2>
+<p>For image generation, use the <a href="https://huggingface.co/ilintar/trellis2-gguf/tree/main">TRELLIS.2 GGUF files</a>. Allow about 17 GB for the full set, plus build and output space. Download the root GGUFs into one directory. With the Hugging Face CLI installed, run</p><pre><code>MODELS=&quot;$HOME/.local/share/trellis-studio/models&quot;
+hf download ilintar/trellis2-gguf --include &quot;*.gguf&quot; --exclude &quot;q4/*&quot; &quot;q8/*&quot; --local-dir &quot;$MODELS&quot;
+&quot;$BIN/trellis-cli&quot; &quot;$ROOT/source/assets/showcase/knight/knight.png&quot; sample.glb -m &quot;$MODELS&quot; --res 512 --seed 42</code></pre>
+<p>For smaller weights, put the contents of q4 or q8 directly in a fresh model directory and add <code>shape_enc.gguf</code> from the root for edits and texturing. Set MODELS to the folder containing the files.</p>
+<p>For <a href="https://huggingface.co/vegax87/Pixal3D">Pixal3D</a>, add the five <code>pixal3d_*.gguf</code> files. For <a href="https://huggingface.co/ilintar/direct3d-v3-gguf">Direct3D-V3</a>, add <code>dinov3_vithplus.gguf</code> and <code>d3dv3_512.gguf</code>, then 1024 and 1536 in order up to the desired resolution.</p></section>
+<section id="web"><h2>Run Studio in a browser</h2>
+<p>Start the API in the same terminal. Keep it on loopback. It accepts uploads without authentication.</p><pre><code>&quot;$BIN/trellis-server&quot; -m &quot;$MODELS&quot; --host 127.0.0.1 --port 8080</code></pre>
+<p>In a second terminal check for <code>ok</code> and inspect the detected weights. Serve the app built with --web.</p><pre><code>curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8080/capabilities
+python3 -m http.server 1420 --bind 127.0.0.1 --directory &quot;$HOME/.local/opt/trellis.cpp/source/app/dist&quot;</code></pre>
+<p>Open <a href="http://127.0.0.1:1420">127.0.0.1:1420</a>. Drop an image, choose 512 and click Generate 3D. Rotate the result and save the GLB. The gallery lives in this browser profile. Stop both processes with Ctrl+C.</p><figure><a href="site/studio.png" target="_blank" rel="noopener"><img src="site/studio.png" alt="The showcase knight in Studio. Rotate the model, check its materials or reopen it from the gallery."></a><figcaption>The showcase knight in Studio. Rotate the model, check its materials or reopen it from the gallery. <a href="site/studio.png">Full size ↗</a></figcaption></figure>
+</section>
+<section id="manual"><h2>Other platforms</h2>
+<p>On macOS install Xcode command line tools, Git, CMake and Ninja. Apple builds enable Metal by default. On Windows use the x64 Visual Studio developer shell with C++ tools, Git, CMake and Ninja. Add <code>-DGGML_VULKAN=ON</code> to the configure command for Vulkan with the SDK installed.</p><pre><code>git clone --recurse-submodules https://github.com/pwilkin/trellis.cpp.git
+cd trellis.cpp
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 4 --target trellis-cli trellis-server trellis-print</code></pre>
+<p>Use binaries from <code>build</code> and pass the weight directory with <code>-m</code>. For Windows ARM64 and Qualcomm HTP see the <a href="https://github.com/pwilkin/trellis.cpp#windows-arm64-and-qualcomm-htp">Snapdragon instructions</a>. To build the desktop app, see the <a href="https://github.com/pwilkin/trellis.cpp/blob/main/app/README.md">Tauri setup</a>.</p></section>
+<section id="fix"><h2>Troubleshooting</h2>
+<table><tbody>
+<tr><th scope="row"><code>Missing GGML</code></th><td>Run git submodule update --init --recursive inside the checkout.</td></tr>
+<tr><th scope="row"><code>Missing model</code></th><td>Check /capabilities and the server’s -m directory. Look for an extra directory level. Restart after changing weights.</td></tr>
+<tr><th scope="row"><code>Server offline</code></th><td>Check /health, the port in Studio Settings and whether another instance already uses it.</td></tr>
+<tr><th scope="row"><code>Out of memory</code></th><td>Try --res 512, fewer build jobs during compilation or smaller weights. Use --no-texture for geometry only.</td></tr>
+<tr><th scope="row"><code>Updating from source</code></th><td>In a clean checkout run git pull --ff-only and git submodule update --init --recursive. Rebuild with --source pointing at that checkout.</td></tr>
+</tbody></table>
+</section>
+</div></div>
+</main>
+<footer class="wrap"><b>trellis.cpp &nbsp; / &nbsp; 0.9.0</b><a href="https://github.com/pwilkin/trellis.cpp/releases">Releases ↗</a><a href="https://github.com/pwilkin/trellis.cpp/tree/main/docs/spec">Specifications ↗</a><a href="#main">Back to top ↑</a></footer>
+</body></html>

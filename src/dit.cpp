@@ -270,8 +270,23 @@ static T* gamma32(ggml_context* c, const Model& m, const std::string& key) {
     return g->type == GGML_TYPE_F32 ? g : ggml_cast(c, g, GGML_TYPE_F32);
 }
 
+struct LayerKV { T *k, *v; };
+
+// Gather after rotary embedding. Only identical coordinates share keys.
+// Unmatched rows point to row zero with zero weight.
+T* reuse_attention_rows(ggml_context* c, T* live, T* src, const DiTReference& ref) {
+    const auto hd = live->ne[0], nh = live->ne[1], n = live->ne[2];
+    T* saved = ggml_reshape_2d(c, src, hd*nh, src->ne[2]);
+    if (ref.rows) saved = ggml_get_rows(c, saved, ref.rows);
+    T* live_weight = ref.live_weight ? ref.live_weight : ggml_scale_bias(c, ref.weight, -1, 1);
+    T* cur = ggml_reshape_2d(c, live, hd*nh, n);
+    T* mix = ggml_add(c, ggml_mul(c, cur, live_weight),
+                         ggml_mul(c, saved, ref.weight));
+    return ggml_reshape_3d(c, mix, hd, nh, n);
+}
+
 static T* self_attn(ggml_context* c, const Model& m, const std::string& pre, T* h,
-                    T* cos, T* sin, const DiTParams& p, T* mask = nullptr) {
+                    T* cos, T* sin, const DiTParams& p, T* mask, LayerKV* kv, const DiTReference* ref) {
     const int hd = p.head_dim, nh = p.n_heads;
     const int64_t L = h->ne[1];
     T* qkv = lin(c, m, pre + ".to_qkv", h);                     // [3*d_model, L]
@@ -285,6 +300,12 @@ static T* self_attn(ggml_context* c, const Model& m, const std::string& pre, T* 
     k = rms_gamma(c, k, gamma32(c, m, pre + ".k_rms_norm.gamma"), p.rms_eps);
     q = apply_rope(c, q, cos, sin);
     k = apply_rope(c, k, cos, sin);
+    if (ref) {
+        k = reuse_attention_rows(c, k, kv->k, *ref);
+        v = reuse_attention_rows(c, v, kv->v, *ref);
+    } else if (kv) {
+        *kv = {k, v};
+    }
     return lin(c, m, pre + ".to_out", sdpa(c, m, q, k, v, p.d_model, mask));
 }
 
@@ -313,7 +334,8 @@ static T* modulate(ggml_context* c, T* x, T* scale, T* shift) {
 
 static T* block(ggml_context* c, const Model& m, int i, T* h, T* mod, T* cond, T* proj,
                 T* cos, T* sin, const DiTParams& p, std::map<std::string, T*>* inter = nullptr,
-                T* self_mask = nullptr, T* cross_mask = nullptr) {
+                T* self_mask = nullptr, T* cross_mask = nullptr,
+                LayerKV* kv = nullptr, const DiTReference* ref = nullptr) {
     const std::string b = "blocks." + std::to_string(i);
     const int dm = p.d_model;
     auto dbg = [&](const char* n, T* t) { if (inter && i == 0) { (*inter)[n] = t; ggml_set_name(t, n); } return t; };
@@ -324,7 +346,7 @@ static T* block(ggml_context* c, const Model& m, int i, T* h, T* mod, T* cond, T
 
     T* hh = layernorm(c, h, p.ln_eps);
     hh = modulate(c, hh, scale_msa, shift_msa);
-    hh = self_attn(c, m, b + ".self_attn", hh, cos, sin, p, self_mask);
+    hh = self_attn(c, m, b + ".self_attn", hh, cos, sin, p, self_mask, kv, ref);
     dbg("blk0_msa", hh);
     h = ggml_add(c, h, ggml_mul(c, hh, gate_msa));
 
@@ -353,7 +375,7 @@ static T* block(ggml_context* c, const Model& m, int i, T* h, T* mod, T* cond, T
 
 ggml_tensor* build_dit_dense(ggml_context* c, const Model& m, const DiTParams& p,
                              T* h0, T* tfreq, T* cond, T* proj, T* cos, T* sin,
-                             std::map<std::string, T*>* inter) {
+                             std::map<std::string, T*>* inter, const DiTReference* ref) {
     g_cast_f32 = p.cast_f32;
     if (p.proj_mode && !proj) throw std::runtime_error("build_dit_dense: proj mode needs a proj input");
     auto keep = [&](const char* n, T* t) { if (inter) (*inter)[n] = t; ggml_set_name(t, n); return t; };
@@ -370,8 +392,13 @@ ggml_tensor* build_dit_dense(ggml_context* c, const Model& m, const DiTParams& p
     // FlashAttention padding masks used to be built once at full [Lk_pad,Lq_pad] size.
     // That becomes a 2.75 GB single tensor at 37,017 tokens. sdpa() now creates an identical
     // mask per QUERY CHUNK, so there is deliberately no full-flow mask tensor here.
+    T* src = ref ? lin(c, m, "input_layer", ref->latent) : nullptr;
     for (int i = 0; i < p.n_blocks; ++i) {
-        h = block(c, m, i, h, mod, cond, proj, cos, sin, p, inter, nullptr, nullptr);
+        LayerKV kv{};
+        if (ref) src = block(c, m, i, src, mod, ref->cond, nullptr, ref->cos, ref->sin,
+                             p, nullptr, nullptr, nullptr, &kv);
+        h = block(c, m, i, h, mod, cond, proj, cos, sin, p, inter, nullptr, nullptr,
+                  ref ? &kv : nullptr, ref);
         if (i == 0) keep("after_block0", h);
         if (i == 1) keep("after_block1", h);
         if (i == p.n_blocks - 1) keep("after_block29", h);

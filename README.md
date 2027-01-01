@@ -1,15 +1,20 @@
-# trellis.cpp
+# trellis.cpp 0.9.0
 
-A standalone, **GGML-based C++** implementation of Microsoft's
-[TRELLIS.2-4B](https://huggingface.co/microsoft/TRELLIS.2-4B) image-to-3D pipeline:
-background removal, image conditioning, the three flow transformers, the VAE decoders,
-mesh extraction and UV-textured GLB export — all in native C++/GGML with no Python at
-runtime. Optionally driven end-to-end from a text prompt with
-[stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) producing the
-input image.
+[Feature gallery](https://pwilkin.github.io/trellis.cpp/) · [Install](https://pwilkin.github.io/trellis.cpp/install.html) · [CLI reference](https://pwilkin.github.io/trellis.cpp/cli.html) · [Server API](https://pwilkin.github.io/trellis.cpp/server.html)
 
-It ports the reference implementation at
-[microsoft/TRELLIS.2](https://github.com/microsoft/TRELLIS.2).
+Turn images into textured 3D models locally. Run the native GGML pipeline in
+Trellis Studio, from a shell or through the HTTP server. The C++ runtime needs
+no Python. Start with one image or combine up to twelve views of an object.
+
+**New in 0.9.0** — [Edit a region](#edit-a-region-of-an-existing-mesh) with a
+brush, box or preset. Keep the original topology, splice in a replacement or
+regenerate the surface. [Prepare a separate STL](docs/spec/32-localized-edit.md)
+for printing, inspect thin walls and compare how far reinforcement moves the
+surface. The textured GLB stays intact.
+
+The project ports [Microsoft TRELLIS.2](https://github.com/microsoft/TRELLIS.2)
+and also supports Pixal3D and Direct3D-V3. You can make the input image with
+[stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp).
 
 ```
 ./build/trellis-cli assets/goblin.png out/goblin.glb      # image -> UV-textured GLB (atlas + PBR)
@@ -17,14 +22,28 @@ python tools/render_glb.py out/goblin.glb out/view.png    # quick multi-view ren
 ```
 
 Prebuilt binaries for Linux and Windows (Vulkan, ROCm, CUDA) are published on the
-[releases page](../../releases). Serves as the `trellis` backend of
+[releases page](../../releases). trellis.cpp serves as the `trellis` backend of
 [Lemonade](https://github.com/lemonade-sdk/lemonade).
 
 ## Quick start
 
-New here? **Trellis Studio** is a one-command install that auto-detects your GPU
-runtime (CUDA / ROCm / Vulkan), downloads the server + weights, and gives you a
-drag-an-image → 3D desktop app with an interactive preview and a saved gallery.
+**Linux source build** — Install Git, a C++17 compiler, CMake, Ninja, Node.js 22
+and npm. The [build script](docs/install.sh) builds the CLI, server, print tool
+and optional browser UI. It leaves model downloads to you. See the
+[installation guide](https://pwilkin.github.io/trellis.cpp/install.html) for
+GPU toolkits, weights and first run.
+
+```bash
+curl -fsSLo install.sh https://pwilkin.github.io/trellis.cpp/install.sh
+bash install.sh --backend cpu --web
+```
+
+**Desktop packages** — The installers below fetch the latest published
+release. Use the source build for features newer than those packages.
+
+The **Trellis Studio** installer selects CUDA or Vulkan, downloads the server and
+weights, and installs the desktop app. For ROCm, select the backend explicitly
+and install the matching TheRock runtime.
 
 ```bash
 # Linux (x86-64)
@@ -74,7 +93,7 @@ it starts and supervises the server for you, so the whole flow is drag-image →
 click → rotate the result.
 
 <p align="center">
-<img src="assets/trellis-studio.png" width="92%" alt="Trellis Studio — drop an image, generate a textured 3D model, preview it interactively">
+<img src="docs/site/studio.png" width="92%" alt="Trellis Studio — drop an image, generate a textured 3D model, preview it interactively">
 </p>
 
 **Using it:**
@@ -261,6 +280,29 @@ mesh's own voxels. `auto` uses the encoder when the file is present. The result 
 input's position and scale (turn this off with `--refine-restore-transform off`). See
 [`docs/spec/31-mesh-refine.md`](docs/spec/31-mesh-refine.md).
 
+### Edit a region of an existing mesh
+
+In Trellis Studio, choose **Edit existing mesh**, or click **Edit this model** on a gallery result. Paint or erase directly on the mesh. To change one part of a larger selection, choose **Isolate part** and click the part to keep highlighted. You can save the selection and pass `--edit-mask selection.mask` in place of `--edit-region`.
+
+Give the model an image of the full object with the desired change. This example adjusts the upper quarter of a textured GLB while keeping the original topology, UVs and texture maps.
+
+```sh
+trellis-cli -i edited-front.png --edit-mesh knight.glb --edit-region top:0.25 \
+  --edit-preserve --res 1024 -m models -o edited.glb
+```
+
+For larger changes, choose **Replace part · lock outside mesh** or pass `--edit-splice`. The editor joins the new part to the original GLB and keeps the original triangles outside the selection. It automatically [repairs the generated part](docs/spec/32-localized-edit.md#automatic-repair) and stops if the repair or join fails. For a separate solid STL, choose [Prepare for printing…](docs/spec/32-localized-edit.md#prepare-for-printing) or run `trellis-print edited.glb edited-print.stl --height-mm 120 --wall-mm 1.2`. This reconstructs the whole mesh, fills enclosed voids and checks for thin features. Add `--preserve-detail` to reinforce thin walls and recover grooves and edges. For faster grid reinforcement, use `--reinforce-thin --smooth 3`. The original GLB stays intact.
+
+For remaining wall warnings, choose **Auto per region** in Studio or run `trellis-cli print edited.glb after.stl --preserve-detail --regions all --region-strength auto --before before.stl --displacement-ply shift.ply`. Add `--server http://127.0.0.1:8080` to use the HTTP server. See [comparison files and region selection](docs/spec/32-localized-edit.md#command-line-comparison).
+
+For regular replacement, omit both `--edit-preserve` and `--edit-splice`. Regeneration blends the join inside the selection over 10% of the model’s longest side. Use `--edit-blend 0` for a hard cut. Decoding and texturing can alter the rest of the mesh too.
+
+Add `--edit-local-texture` to keep the original GLB's base color, metallic and roughness outside the edit. The editor projects these onto the new surface and blends them into the generated material over the same band. Use a static GLB with one opaque metallic-roughness material. The new UV layout can soften fine details.
+
+Add `--edit-source-image front.png` to invert the original shape and reuse its attention during generation. The optional `--edit-source-ss` guide also inverts coarse structure. Both take extra model passes.
+
+All editing modes need `shape_enc.gguf` and support `--res 512`, `1024` (default) and `1536`. Higher resolutions refine the model grid. Painted masks stay at 96³. Preservation keeps the original vertex count. See [local mesh editing](docs/spec/32-localized-edit.md) for box selection, input restrictions and tests.
+
 ### Direct3D-V3 and arbitrary-mesh texturing
 
 `--model direct3d` (alias `--direct3d`) runs [Direct3D-V3](https://huggingface.co/wushuang98/Direct3D-V3)'s
@@ -301,7 +343,7 @@ or convert them with `python tools/convert_direct3d.py`).
 
 ```
 GET  /health        -> "ok"
-GET  /capabilities  -> {"multiview":true,"models":{...},"retopo":bool} (detected from --models and build)
+GET  /capabilities  -> features, installed model families and retopology support
 POST /generate      multipart/form-data with an "image" file part; optional text
                     fields "model" (trellis|pixal3d|direct3d), "seed", "resolution"
                     (512/1024/1536), "bg_removal" (auto|threshold|birefnet), "uv"
@@ -320,15 +362,21 @@ POST /generate      multipart/form-data with an "image" file part; optional text
 POST /refine        a "mesh" part (GLB or OBJ) + one or more "image" parts and the
                     same fields, plus "refine_coords" (auto|encoder|voxel) and
                     "restore_transform" (on|off).
-POST /jobs          asynchronous form of the two above: same fields ("task"=refine for
-                    /refine) -> 202 {"id","status","position"}; errors in the fields
+POST /edit          "mesh" + target "image" parts and either "edit_region" or
+                    "edit_mask". See the local editing guide for optional fields.
+POST /print         "mesh" with optional height_mm, wall_mm, grid, close_radius, reinforce,
+                    largest_only, smooth, regions or region_base + region_mask, region_strength
+                    -> STL, wall map or full before/after comparison
+POST /edit/preview  "mesh" + "output" -> CPU preview positions and triangle indices
+POST /jobs          asynchronous generation, refinement or edit ("task"=generate,
+                    refine or edit) -> 202 {"id","status","position"}; errors in the fields
                     still answer 400 at once.
 GET  /jobs/{id}     -> {"status": queued|running|done|error, "position", "elapsed", "error"}
 GET  /jobs/{id}/result   -> model/gltf-binary (409 while queued or running)
 DELETE /jobs/{id}   cancels a queued job or frees a finished one (409 while running).
 ```
 
-Requests run one at a time, in arrival order. `/generate` and `/refine` hold the connection
+Generation jobs run one at a time, in arrival order. `/generate`, `/refine` and `/edit` hold the connection
 open for the whole run, which at 1024 can be 20 minutes, longer than browsers and proxies
 wait for a response (Firefox gives up after 300 s). Use `/jobs` for long runs or remote
 clients; Trellis Studio does. Finished jobs are kept for 60 minutes.
@@ -413,7 +461,7 @@ Every neural component is validated against PyTorch (the `trellis-test-*` binari
 | SS flow DiT | `microsoft/TRELLIS.2-4B` `ss_flow_img_dit_1_3B_64` | 1.3B, bf16 |
 | Shape SLAT flow | `…/slat_flow_img2shape_dit_1_3B_{512,1024}` | 1.3B, bf16; `_1024` drives the cascade's HR pass |
 | Tex SLAT flow | `…/slat_flow_imgshape2tex_dit_1_3B_{512,1024}` | 1.3B, bf16; `_1024` drives the cascade's HR pass |
-| Shape encoder | `…/shape_enc_next_dc_f16c32` | FlexiDualGrid VAE encoder (`shape_enc.gguf`, for `--refine-mesh`, `--texture-mesh`, textured Direct3D-V3) |
+| Shape encoder | `…/shape_enc_next_dc_f16c32` | FlexiDualGrid VAE encoder (`shape_enc.gguf`, for `--edit-mesh`, `--refine-mesh`, `--texture-mesh`, textured Direct3D-V3) |
 | Shape decoder | `…/shape_dec_next_dc_f16c32` | FlexiDualGrid VAE |
 | Tex decoder | `…/tex_dec_next_dc_f16c32` | Sparse U-Net VAE, 6-ch |
 | SS decoder | `microsoft/TRELLIS-image-large` `ss_dec_conv3d_16l8` | reused from v1 |

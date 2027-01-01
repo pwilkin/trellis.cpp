@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(trellis_cpp VERSION 0.9.1 LANGUAGES CXX C)
+project(trellis_cpp VERSION 0.9.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,24 +35,6 @@ if(GIT_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
   else()
     set(TRELLIS_GIT_COMMIT "")
   endif()
-
-  execute_process(
-    COMMAND "${GIT_EXECUTABLE}" tag --sort=-v:refname
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    OUTPUT_VARIABLE TRELLIS_GIT_TAGS
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
-  if(NOT "${TRELLIS_GIT_TAGS}" STREQUAL "")
-    string(REPLACE "\n" ";" TRELLIS_GIT_TAG_LIST "${TRELLIS_GIT_TAGS}")
-    list(GET TRELLIS_GIT_TAG_LIST 0 TRELLIS_LATEST_TAG)
-    if(NOT "${TRELLIS_LATEST_TAG}" STREQUAL "")
-      set(TRELLIS_APP_VERSION "${TRELLIS_LATEST_TAG}")
-    endif()
-  endif()
-endif()
-
-if(NOT TRELLIS_APP_VERSION MATCHES "^v")
-  set(TRELLIS_APP_VERSION "v${TRELLIS_APP_VERSION}")
 endif()
 
 set(TRELLIS_BUILD_BACKEND "cpu")
@@ -96,6 +78,11 @@ add_library(trellis_core STATIC
   src/flow_runner.cpp
   src/multiview.cpp
   src/mesh_io.cpp
+  src/print_mesh.cpp
+  src/edit_region.cpp
+  src/edit_material.cpp
+  src/edit_splice.cpp
+  src/edit_repair.cpp
   src/mesh_voxelize.cpp
   src/ss_decoder.cpp
   src/mesh_glb.cpp
@@ -465,6 +452,18 @@ add_executable(trellis-test-shape-dec src/test_shape_dec.cpp)
 target_link_libraries(trellis-test-shape-dec PRIVATE trellis_core)
 set_target_properties(trellis-test-shape-dec PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
+add_library(trellis_print_cli STATIC src/print_cli.cpp)
+target_include_directories(trellis_print_cli PRIVATE ${CMAKE_SOURCE_DIR}/thirdparty/cpp-httplib)
+target_link_libraries(trellis_print_cli PUBLIC trellis_core)
+add_executable(trellis-print src/trellis-print.cpp)
+target_link_libraries(trellis-print PRIVATE trellis_print_cli)
+set_target_properties(trellis-print PROPERTIES BUILD_RPATH "${GGML_RPATH}")
+add_executable(trellis-test-print src/test_print.cpp)
+target_link_libraries(trellis-test-print PRIVATE trellis_core)
+
+add_executable(trellis-test-edit src/test_edit.cpp src/trellis_args.cpp)
+target_link_libraries(trellis-test-edit PRIVATE trellis_core)
+
 add_executable(trellis-test-mesh-io src/test_mesh_io.cpp)
 target_link_libraries(trellis-test-mesh-io PRIVATE trellis_core)
 set_target_properties(trellis-test-mesh-io PROPERTIES BUILD_RPATH "${GGML_RPATH}")
@@ -498,11 +497,12 @@ target_link_libraries(trellis-test-pixal3d PRIVATE trellis_core)
 set_target_properties(trellis-test-pixal3d PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
 add_executable(trellis-cli src/trellis_cli_main.cpp src/trellis_cli.cpp src/trellis_args.cpp)
-target_link_libraries(trellis-cli PRIVATE trellis_core)
+target_link_libraries(trellis-cli PRIVATE trellis_print_cli)
 set_target_properties(trellis-cli PROPERTIES BUILD_RPATH "${GGML_RPATH}")
 
 # Resident HTTP server (keeps the process warm; wraps trellis_run).
 find_package(Threads REQUIRED)
+target_link_libraries(trellis_print_cli PUBLIC Threads::Threads)
 add_executable(post-replay src/post_replay.cpp)
 if(TARGET trellis-retopo-atlas)
   add_dependencies(trellis-retopo-atlas post-replay trellis-audit-quad-topology

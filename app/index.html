@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
     <title>Trellis Studio</title>
     <!-- The vendored <model-viewer> (three.js-based) is loaded at runtime from
          public/vendor by viewer.ts, so Vite doesn't try to bundle it. -->
@@ -27,6 +28,7 @@
 
     <main class="workspace">
       <section class="panel panel-left">
+        <div id="target-label" class="hidden">Target image · show the whole object</div>
         <div id="dropzone" class="dropzone" tabindex="0">
           <img id="input-preview" class="input-preview hidden" alt="input" />
           <div id="dropzone-hint" class="dropzone-hint">
@@ -53,6 +55,7 @@
             <span>Model / Mode</span>
             <select id="ctl-model">
               <option value="trellis" selected>TRELLIS.2 (image → 3D)</option>
+              <option value="edit">Edit existing mesh</option>
               <option value="direct3d">Direct3D-V3 (high-detail surface)</option>
               <option value="pixal3d">Pixal3D (view-aligned)</option>
               <option value="texture-mesh">Texture existing mesh</option>
@@ -60,6 +63,77 @@
             <div id="model-hint" class="ctl-hint hidden"></div>
           </label>
 
+          <div id="edit-fields" class="ctl-group hidden">
+            <div class="ctl">Source mesh
+              <button id="edit-choose-mesh" type="button" class="tool-btn">Choose mesh…</button><input hidden type="file" id="edit-mesh" accept=".glb,.gltf,.obj,.ply" />
+            </div>
+            <div class="file-row"><span class="file-name" id="edit-name">Choose a mesh or edit a gallery model.</span>
+              <button id="edit-preview" class="link-btn" disabled>Selection</button></div>
+            <label class="ctl">Output
+              <select id="edit-output">
+                <option value="splice">Replace part · lock outside mesh</option>
+                <option value="local">Replace part · keep nearby material</option>
+                <option value="preserve">Deform · keep topology and images</option>
+                <option value="global">Replace part · repaint all</option>
+                <option value="clay">Replace part · geometry only</option>
+              </select>
+            </label>
+            <div id="edit-help" class="muted"></div>
+            <div class="ctl-grid">
+              <label class="ctl">Selection
+                <select id="edit-side">
+                  <option value="top">Top</option><option value="bottom">Bottom</option>
+                  <option value="left">Left</option><option value="right">Right</option>
+                  <option value="front">Front (+Z)</option><option value="back">Back (−Z)</option>
+                  <option value="box">Box</option><option value="paint">Painted</option>
+                </select>
+              </label>
+              <label id="edit-fraction-wrap" class="ctl">Size (%)
+                <input type="number" id="edit-fraction" min="1" max="100" value="25">
+              </label>
+              <button class="tool-btn hidden" id="edit-load-mask">Load mask…</button>
+              <input type="file" id="edit-mask-file" accept=".mask" hidden>
+            </div>
+            <label class="ctl hidden" id="edit-box-wrap">Box in source coordinates
+              <input id="edit-box" placeholder="xmin,ymin,zmin,xmax,ymax,zmax" spellcheck="false">
+            </label>
+            <div class="ctl-grid">
+              <label class="ctl">Blend (%)
+                <input id="edit-blend" type="number" min="0" max="50" value="10" step="0.5">
+              </label>
+              <label class="ctl">Steps
+                <input id="edit-steps" type="number" min="1" max="100" value="12">
+              </label>
+            </div>
+            <details class="adv" id="edit-context">
+              <summary>Source inversion</summary>
+              <div class="muted">Add a view of the original mesh to guide the edit. Use the same angle as the target.</div>
+              <div class="ctl">Original image<button id="edit-choose-source" type="button" class="tool-btn">Choose original…</button><input hidden id="edit-source" type="file" accept="image/*"></div>
+              <div class="file-row"><span class="file-name" id="edit-source-name">Off</span>
+                <button class="link-btn" id="edit-clear-source">Clear</button></div>
+              <label class="ctl-check"><input id="edit-kv" type="checkbox" checked disabled>Reuse source attention</label>
+              <div class="ctl">Structure guide (optional)
+                <button id="edit-choose-ss" type="button" class="tool-btn">Choose guide…</button><input hidden id="edit-ss" type="file" accept=".ssc" disabled>
+              </div>
+              <div class="file-row"><span class="file-name" id="edit-ss-name">No guide</span>
+                <button class="link-btn" id="edit-clear-ss">Clear</button></div>
+              <div class="muted">Make a guide for this exact mesh with tools/encode_edit_source.py.</div>
+            </details>
+            <details class="adv" id="edit-export">
+              <summary>Mesh and texture export</summary>
+              <label class="ctl">Target faces (blank for automatic)
+                <input id="edit-faces" type="number" min="1000" max="2147483647" step="1" placeholder="Auto">
+              </label>
+              <div id="edit-textures" class="ctl-group">
+                <label class="ctl"><span id="edit-atlas-label">Atlas size (pixels)</span>
+                  <input id="edit-atlas" type="number" min="256" max="8192" step="1" placeholder="Auto">
+                </label>
+                <label class="ctl-check"><input id="edit-normal" type="checkbox">Bake new normals</label>
+                <label class="ctl-check"><input id="edit-webp" type="checkbox">Compress textures with WebP</label>
+              </div>
+            </details>
+            <div id="edit-message" class="ctl-hint" role="status"></div>
+          </div>
           <div id="target-mesh-wrap" class="ctl hidden">
             <span>Target mesh (.glb / .gltf / .obj / .ply)</span>
             <div class="file-row">
@@ -248,10 +322,36 @@
       </section>
 
       <section class="panel viewer-panel">
+        <div id="edit-panel" class="hidden">
+          <div class="edit-tools">
+            <button class="tool-btn" data-tool="orbit" aria-pressed="true">Rotate</button>
+            <button class="tool-btn" data-tool="add">Paint</button>
+            <button class="tool-btn" data-tool="erase">Erase</button>
+            <button class="tool-btn" data-tool="isolate">Isolate part</button>
+            <button class="tool-btn" id="edit-undo" disabled>Undo</button>
+            <button class="tool-btn" id="edit-clear">Clear</button>
+            <button class="link-btn" id="edit-reset">Reset view</button>
+          </div>
+          <div id="edit-stage">
+            <canvas id="edit-canvas" aria-label="Source mesh. Orange shows the selected region."></canvas>
+            <div id="edit-loading" role="status"></div>
+            <div id="edit-cursor" hidden></div>
+          </div>
+          <div class="edit-tools">
+            <label>Brush radius <input type="range" id="edit-radius" min="1" max="28" value="6"> <output id="edit-radius-label">6</output></label>
+            <span id="edit-count"></span>
+            <button class="link-btn" id="edit-save-mask">Save mask</button>
+            <button class="link-btn" id="edit-result">Show result</button>
+          </div>
+          <div id="edit-instruction"></div>
+        </div>
         <div id="viewer-mount" class="viewer-mount"></div>
         <div class="viewer-toolbar">
           <button id="reset-view" class="tool-btn" disabled>Reset view</button>
+          <button class="tool-btn hidden" id="return-selection">Selection</button>
+          <button id="edit-current" class="tool-btn" disabled>Edit this model</button>
           <button id="save-glb" class="tool-btn" disabled>Save GLB…</button>
+          <button id="print-open" class="tool-btn">Prepare for printing…</button>
           <span id="viewer-caption" class="viewer-caption muted"></span>
         </div>
       </section>
@@ -264,6 +364,110 @@
       </div>
       <div id="gallery" class="gallery"></div>
     </section>
+
+    <dialog id="print-dialog" class="modal-card" aria-labelledby="print-title">
+      <div class="modal-head">
+        <span id="print-title">Prepare for printing</span>
+        <button id="print-close" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div id="print-body">
+        <form class="modal-body" id="print-form">
+          <div class="muted">Build a separate solid STL. This fills enclosed cavities and can merge nearby details. Your textured GLB stays intact.</div>
+          <div id="print-source"></div>
+          <label class="ctl">Or choose a GLB or OBJ (Y up)
+            <input type="file" id="print-file" accept=".glb,.obj" />
+          </label>
+          <div class="ctl-grid">
+            <label class="ctl">Height (mm)
+              <input name="height_mm" type="number" value="120" min="1" max="5000" step="any" required />
+            </label>
+            <label class="ctl">Wall target (mm)
+              <input name="wall_mm" type="number" value="1.2" min="0.01" max="100" step="any" required />
+            </label>
+            <label class="ctl">Longest side (cells)
+              <select name="grid"><option>128</option><option selected>256</option><option>384</option></select>
+            </label>
+            <label class="ctl" title="Higher values seal larger gaps and may close intentional openings.">Closing radius (cells)
+              <input name="close_radius" type="number" value="1" min="0" max="5" required />
+            </label>
+            <label class="ctl">Reinforcement
+              <select name="reinforce">
+                <option value="off">None</option>
+                <option value="detail">Preserve detail</option>
+                <option value="thin">Thin areas only</option>
+                <option value="on">All surfaces</option>
+              </select>
+            </label>
+            <label class="ctl">Surface smoothing
+              <select name="smooth">
+                <option value="0">Off</option>
+                <option value="1">Light</option>
+                <option value="3">Moderate</option>
+                <option value="5">Strong</option>
+              </select>
+            </label>
+          </div>
+          <div id="print-hint" class="muted"></div>
+          <label class="ctl-check"><input type="checkbox" name="largest_only" /> Keep only the largest connected part</label>
+          <div id="print-status" role="status"></div>
+          <div class="modal-actions">
+            <button class="tool-btn" id="print-prepare">Prepare STL</button>
+            <button type="button" class="primary" id="print-save" disabled>Save STL…</button>
+          </div>
+        </form>
+        <section id="wall-map" aria-labelledby="wall-title" hidden>
+          <div class="wall-header">
+            <strong id="wall-title">Wall thickness</strong>
+            <label class="ctl-check"><input id="wall-colors" type="checkbox" checked /> Heatmap</label>
+            <label class="ctl-check"><input id="wall-pins" type="checkbox" checked /> Markers</label>
+            <button class="tool-btn" id="wall-reset">Reset view</button>
+          </div>
+          <div class="wall-nav" id="wall-compare" hidden>
+            <button class="tool-btn" id="wall-before">Before</button>
+            <button class="tool-btn" id="wall-after">After</button>
+            <button class="tool-btn" id="wall-motion">Displacement</button>
+            <span id="wall-delta"></span>
+          </div>
+          <div id="wall-summary"></div>
+          <canvas id="wall-canvas" aria-label="Prepared STL with wall thickness warnings" aria-describedby="wall-controls"></canvas>
+          <div class="wall-legend">
+            <span id="wall-low"></span><span id="wall-near"></span><span id="wall-neutral">No short path detected</span>
+          </div>
+          <div class="wall-nav">
+            <button class="tool-btn" id="wall-prev" aria-label="Previous thin face">‹</button>
+            <button class="tool-btn" id="wall-first">Thinnest</button>
+            <button class="tool-btn" id="wall-next" aria-label="Next thin face">›</button>
+            <span id="wall-focus" role="status"></span>
+            <label class="ctl-check"><input id="wall-cut" type="checkbox" disabled /> Cutaway</label>
+          </div>
+          <div class="wall-nav" id="wall-regions">
+            <button class="tool-btn" id="wall-region-prev" aria-label="Previous region by area">‹</button>
+            <button class="tool-btn" id="wall-largest">Largest</button>
+            <button class="tool-btn" id="wall-region-next" aria-label="Next region by area">›</button>
+            <span id="wall-area"></span>
+            <button class="tool-btn" id="wall-select" disabled>Select region</button>
+          </div>
+          <div class="wall-nav" id="wall-strength-row" hidden>
+            <label><input id="wall-auto" type="checkbox" /> Auto per region</label>
+            <label for="wall-strength">Strength</label>
+            <input id="wall-strength" type="range" min="20" max="180" step="20" value="100" />
+            <output id="wall-limit" for="wall-strength"></output>
+            <button class="tool-btn" id="wall-default">Reset to 100%</button>
+          </div>
+          <div class="wall-nav" id="wall-actions">
+            <span id="wall-selection"></span>
+            <button class="tool-btn" id="wall-ten">Select largest 10</button>
+            <button class="tool-btn" id="wall-all">All</button>
+            <button class="tool-btn" id="wall-clear" disabled>Clear</button>
+            <button class="tool-btn" id="wall-apply" disabled>Reinforce selected</button>
+            <button class="tool-btn" id="wall-undo" hidden>Undo reinforcement</button>
+          </div>
+          <div id="wall-message" role="status" hidden></div>
+          <div id="wall-readout"></div>
+          <div id="wall-controls" class="muted">Click a marker or a thin face, then select its region. Markers include hidden faces. Cutaway reveals them. Drag to rotate, Shift-drag to pan and scroll to zoom.</div>
+        </section>
+      </div>
+    </dialog>
 
     <div id="settings-modal" class="modal hidden">
       <div class="modal-card">

@@ -140,6 +140,7 @@ if ($SkipModels) {
   Log "downloading TRELLIS.2 weights [$WeightsLabel, resumable] -> $ModelsDir"
   New-Item -ItemType Directory -Force -Path $ModelsDir | Out-Null
   foreach ($m in $Models) { Download "$HfBase/$QuantPath$m" (Join-Path $ModelsDir $m) }
+  Download "$HfBase/shape_enc.gguf" (Join-Path $ModelsDir "shape_enc.gguf")
 }
 
 # ---- 3. desktop app --------------------------------------------------------

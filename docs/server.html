@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTTP API · trellis.cpp</title>
+<meta name="description" content="Server options, multipart fields and response formats for the local trellis.cpp API.">
+<link rel="stylesheet" href="site/styles.css">
+<script defer src="site/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap bar">
+<a class="brand" href="index.html"><svg viewBox="0 0 36 38" aria-hidden="true"><path d="M18 2 34 11V28L18 36 2 28V11Z M2 11 18 20 34 11 M18 20V36 M10 7 26 15V32 M26 7 10 15V32 M2 19 18 28 34 19" fill="none" stroke="currentColor" stroke-width="2"/></svg>trellis.cpp</a>
+<nav aria-label="Main"><a href="index.html">Overview</a><a href="install.html">Install</a><a href="cli.html">CLI</a><a href="server.html" aria-current="page">Server API</a></nav><a class="git" href="https://github.com/pwilkin/trellis.cpp">GitHub ↗</a>
+</div></header>
+<main id="main" class="wrap">
+<div class="lead"><div class="label">Reference &nbsp; / &nbsp; 0.9.0</div><h1>Server API</h1><p>Submit images and meshes, queue work and inspect printable geometry from any HTTP client.</p></div>
+<div class="layout"><aside><label hidden>Filter options<input type="search" placeholder="Type a name or value"></label><output aria-live="polite"></output><nav aria-label="On this page"><a href="#start">Start the server</a><a href="#routes">Endpoints</a><a href="#jobs">Queued jobs</a><a href="#generate">Generation fields</a><a href="#export">Textures and export</a><a href="#edit">Refinement and edits</a><a href="#print">STL and wall maps</a></nav></aside><div class="content">
+<section id="start"><h2>Start the server</h2>
+<pre><code>trellis-server -m &quot;$MODELS&quot; --host 127.0.0.1 --port 8080 --res 1024</code></pre>
+<p>Keep this unauthenticated service on a trusted machine. It permits cross-origin browser requests. <a href="cli.html#runtime">Runtime flags</a> select the device, scheduler, precision, threads, host and port. The shared <a href="cli.html">generation flags</a> set defaults. Send edits per request. Set <code>TRELLIS_NO_EDIT_CACHE=1</code> to disable reuse of source inversions on loopback.</p>
+<p>Use multipart/form-data for POST requests. Prefix file paths with @ in curl. Upload self-contained files. Most inputs use text values unless marked as files. Successful generation, refinement and editing return <code>model/gltf-binary</code>.</p></section>
+<section id="routes"><h2>Endpoints</h2>
+<table><tbody>
+<tr><th scope="row"><code>GET /health</code></th><td>Returns ok when the server responds.</td></tr>
+<tr><th scope="row"><code>GET /capabilities</code></th><td>JSON with multiview, editing, edit_splice, edit_repair, print_mesh, print_auto, print_comparison and retopo. Check models for trellis, pixal3d, direct3d, direct3d_1024, direct3d_1536, editing, edit_high and texture_mesh weights.</td></tr>
+<tr><th scope="row"><code>POST /generate</code></th><td>Image to GLB, including texturing an existing mesh.</td></tr>
+<tr><th scope="row"><code>POST /refine</code></th><td>Mesh and one or more images to refined GLB.</td></tr>
+<tr><th scope="row"><code>POST /edit</code></th><td>Source mesh, selection and target views to edited GLB.</td></tr>
+<tr><th scope="row"><code>POST /edit/preview</code></th><td>Validate and return positions and triangles on CPU.</td></tr>
+<tr><th scope="row"><code>POST /print</code></th><td>Mesh to STL, optional thickness map or comparison.</td></tr>
+<tr><th scope="row"><code>POST /jobs</code></th><td>Submit a generation, refinement or edit. Returns 202 with id, status and position.</td></tr>
+<tr><th scope="row"><code>GET /jobs/{id}</code></th><td>JSON with status, position, elapsed and error. States are queued, running, done or error.</td></tr>
+<tr><th scope="row"><code>GET /jobs/{id}/result</code></th><td>Download the completed GLB. Returns 409 while queued or running.</td></tr>
+<tr><th scope="row"><code>DELETE /jobs/{id}</code></th><td>Cancel a queued job or release a finished result. Running jobs return 409.</td></tr>
+<tr><th scope="row"><code>OPTIONS *</code></th><td>Browser preflight on any route. Returns 204.</td></tr>
+</tbody></table>
+</section>
+<section id="jobs"><h2>Queued jobs</h2>
+<p>Jobs run one at a time in arrival order. Synchronous requests hold the connection open. For a long run, use the queue to avoid browser and proxy timeouts. Download results within 60 minutes of completion. Invalid fields can return HTTP 400 before a job enters the queue.</p><table><tbody>
+<tr><th scope="row"><code>task</code></th><td>On /jobs use generate (default), refine or edit with the fields for that endpoint.</td></tr>
+</tbody></table>
+<pre><code>api=http://127.0.0.1:8080
+id=$(curl -fsS -F task=generate -F image=@front.png &quot;$api/jobs&quot; | jq -er .id)
+curl -fsS &quot;$api/jobs/$id&quot;
+# Repeat the status check until done, then download
+curl -fsS &quot;$api/jobs/$id/result&quot; -o model.glb</code></pre>
+</section>
+<section id="generate"><h2>Generation fields</h2>
+<pre><code>curl -fsS -F image=@front.png -F image=@back.png -F azimuths=0,180 -F resolution=512 http://127.0.0.1:8080/generate -o model.glb</code></pre>
+<table><tbody>
+<tr><th scope="row"><code>image</code></th><td>Required image file. Repeat for up to 12 TRELLIS.2 views.</td></tr>
+<tr><th scope="row"><code>model</code></th><td>trellis (default), pixal3d or direct3d.</td></tr>
+<tr><th scope="row"><code>resolution</code></th><td>512, 1024 (default) or 1536.</td></tr>
+<tr><th scope="row"><code>seed</code></th><td>Integer. Default 0 picks a random seed.</td></tr>
+<tr><th scope="row"><code>bg_removal</code></th><td>auto, threshold or birefnet.</td></tr>
+<tr><th scope="row"><code>azimuths</code></th><td>Comma-separated angles or view names, one per image. Include for multiple views.</td></tr>
+<tr><th scope="row"><code>elevations</code></th><td>Comma-separated vertical angles in degrees, one per image.</td></tr>
+<tr><th scope="row"><code>blend_temp</code></th><td>Positive view mixing temperature, default 2.</td></tr>
+<tr><th scope="row"><code>front_axis</code></th><td>-y (default), +y, +x, -x, ref-z or ref-x.</td></tr>
+<tr><th scope="row"><code>yaw_offset</code></th><td>Rotation added to each azimuth, in degrees. Default 0.</td></tr>
+<tr><th scope="row"><code>texture_mesh</code></th><td>Mesh file for single-image texturing. Omit for Direct3D-V3, refinement or editing.</td></tr>
+<tr><th scope="row"><code>coarse_mesh</code></th><td>Optional starting mesh file for Direct3D-V3.</td></tr>
+<tr><th scope="row"><code>geom_image</code></th><td>Optional separate geometry image file for Direct3D-V3.</td></tr>
+<tr><th scope="row"><code>d3d_steps</code></th><td>Direct3D-V3 steps, positive integer. Default 10.</td></tr>
+<tr><th scope="row"><code>d3d_cfg</code></th><td>Non-negative Direct3D-V3 guidance. Default 7.</td></tr>
+<tr><th scope="row"><code>d3d_max_tokens</code></th><td>Positive active patch limit per stage. Default 20000.</td></tr>
+<tr><th scope="row"><code>fov</code></th><td>Pixal3D horizontal field of view, greater than 0 and below 180°. Default 49.13°.</td></tr>
+<tr><th scope="row"><code>mesh_scale</code></th><td>Positive Pixal3D scale. Default 1.</td></tr>
+<tr><th scope="row"><code>extend_pixel</code></th><td>Non-negative integer border in Pixal3D pixels. Default 0.</td></tr>
+</tbody></table>
+</section>
+<section id="export"><h2>Textures and export</h2>
+<table><tbody>
+<tr><th scope="row"><code>texture</code></th><td>on (default) or off for geometry only.</td></tr>
+<tr><th scope="row"><code>tex_res</code></th><td>auto, 512 or 1024 for the material volume.</td></tr>
+<tr><th scope="row"><code>uv</code></th><td>xatlas (default) or box.</td></tr>
+<tr><th scope="row"><code>band</code></th><td>Remesh band width. Omit for automatic selection.</td></tr>
+<tr><th scope="row"><code>faces</code></th><td>Target triangle count, auto or at least 1000.</td></tr>
+<tr><th scope="row"><code>atlas</code></th><td>UV atlas in pixels, auto or 256–8192.</td></tr>
+<tr><th scope="row"><code>normal_map</code></th><td>on or off (default). Bake tangent-space normals.</td></tr>
+<tr><th scope="row"><code>webp</code></th><td>on or off. Omit for build and output defaults.</td></tr>
+<tr><th scope="row"><code>retopo</code></th><td>on or off (default). Requires quad support and textures.</td></tr>
+<tr><th scope="row"><code>retopo_grid</code></th><td>512, 1024 or 1536. Defaults to the generation resolution.</td></tr>
+<tr><th scope="row"><code>retopo_first_faces</code></th><td>Initial face target, 0 or greater. Default 0.</td></tr>
+<tr><th scope="row"><code>retopo_final_faces</code></th><td>Final positive face target. Default 50000.</td></tr>
+<tr><th scope="row"><code>retopo_atlas</code></th><td>1024, 2048 or 4096 (default).</td></tr>
+<tr><th scope="row"><code>retopo_no_weld_fill</code></th><td>on to skip initial weld and hole fill. Default off.</td></tr>
+<tr><th scope="row"><code>retopo_dual_pbr</code></th><td>on for separate 1024 quad materials. Requires retopo=on and tex_res=512 with TRELLIS.2 at 1024, Direct3D-V3 or mesh texturing. Default off.</td></tr>
+</tbody></table>
+</section>
+<section id="edit"><h2>Refinement and edits</h2>
+<pre><code>curl -fsS -F mesh=@source.glb -F image=@target.png -F edit_region=top:0.25 -F edit_preserve=on http://127.0.0.1:8080/edit -o result.glb</code></pre>
+<table><tbody>
+<tr><th scope="row"><code>mesh</code></th><td>Required source mesh file for /refine, /edit, /edit/preview and /print.</td></tr>
+<tr><th scope="row"><code>refine_coords</code></th><td>/refine only. auto, encoder or voxel.</td></tr>
+<tr><th scope="row"><code>restore_transform</code></th><td>/refine only. Restore input position and scale. Default on.</td></tr>
+<tr><th scope="row"><code>edit_region</code></th><td>One named side with optional fraction or a six-number box. Choose this or edit_mask.</td></tr>
+<tr><th scope="row"><code>edit_mask</code></th><td>Binary file containing the 96³ selection from Studio.</td></tr>
+<tr><th scope="row"><code>edit_blend</code></th><td>Transition width inside the selection, 0–0.5 of the longest side.</td></tr>
+<tr><th scope="row"><code>edit_source_image</code></th><td>Original view file to invert the source and reuse attention.</td></tr>
+<tr><th scope="row"><code>edit_source_ss</code></th><td>Optional .ssc structure file. Requires edit_source_image.</td></tr>
+<tr><th scope="row"><code>edit_no_kv</code></th><td>on to disable attention reuse with edit_source_image.</td></tr>
+<tr><th scope="row"><code>edit_preserve</code></th><td>on to deform the original GLB. Omit remesh and material overrides.</td></tr>
+<tr><th scope="row"><code>edit_splice</code></th><td>on to retain outer triangles and insert a repaired patch. Requires a compatible textured GLB.</td></tr>
+<tr><th scope="row"><code>edit_local_texture</code></th><td>on to transfer original GLB materials during regeneration.</td></tr>
+<tr><th scope="row"><code>steps</code></th><td>For /edit and task=edit, 1–100 sampling steps.</td></tr>
+<tr><th scope="row"><code>output</code></th><td>For /edit/preview only. Optional validation mode preserve, splice, local, global or clay. Send only mesh and output.</td></tr>
+</tbody></table>
+<p>Preview returns two uint32 counts (vertices, triangles), then three float32 coordinates per vertex and three int32 indices per triangle. The limit is five million of each. See the <a href="https://github.com/pwilkin/trellis.cpp/blob/main/docs/spec/32-localized-edit.md">selection format and mode restrictions</a>.</p></section>
+<section id="print"><h2>STL and wall maps</h2>
+<pre><code>curl -fsS -D stats.txt -F mesh=@source.glb -F reinforce=detail -F regions=all -F region_strength=auto http://127.0.0.1:8080/print -o print.stl</code></pre>
+<table><tbody>
+<tr><th scope="row"><code>mesh</code></th><td>Required mesh file. Send a self-contained Y-up GLB or OBJ.</td></tr>
+<tr><th scope="row"><code>height_mm</code></th><td>Finished height, 1–5000. Default 120.</td></tr>
+<tr><th scope="row"><code>wall_mm</code></th><td>Wall warning threshold, 0.01–100. Default 1.2.</td></tr>
+<tr><th scope="row"><code>grid</code></th><td>Cells on the longest side, 64–384. Default 256.</td></tr>
+<tr><th scope="row"><code>close_radius</code></th><td>Closing radius in cells, 0–5. Default 1.</td></tr>
+<tr><th scope="row"><code>largest_only</code></th><td>on to retain the largest component only. Default off.</td></tr>
+<tr><th scope="row"><code>reinforce</code></th><td>off (default), on for all surfaces, thin for thin areas or detail for detail recovery.</td></tr>
+<tr><th scope="row"><code>smooth</code></th><td>Smoothing passes, 0–5. Default 3 for detail and 0 otherwise.</td></tr>
+<tr><th scope="row"><code>regions</code></th><td>Choose all, largest, top:N or IDs such as 1,3. Alternative to sending a custom mask.</td></tr>
+<tr><th scope="row"><code>region_base</code></th><td>Exact STL file from the same settings before regional reinforcement.</td></tr>
+<tr><th scope="row"><code>region_mask</code></th><td>Binary file paired with region_base. One byte per face, 1 to select a flagged face, 0 elsewhere.</td></tr>
+<tr><th scope="row"><code>region_strength</code></th><td>With a selection, auto or 20–180 percent. Default 100.</td></tr>
+<tr><th scope="row"><code>Accept</code></th><td>HTTP header. Default response model/stl. Request application/vnd.trellis.wall-map or application/vnd.trellis.print-comparison to include measurements.</td></tr>
+</tbody></table>
+<p>Read JSON statistics from <code>X-Print-Stats</code>. One CPU print can run alongside generation. A second print gets 429. Both input and output are limited to five million triangles.</p>
+<p>A wall map starts with a binary STL. Read its little-endian uint32 triangle count n at byte 80 and save only the first 84 + 50n bytes as STL. The next n float32 values give short paths in mm, or zero when none was detected. A comparison contains the after and before maps, face displacements, region IDs and JSON. <a href="https://github.com/pwilkin/trellis.cpp/blob/main/docs/spec/32-localized-edit.md#full-comparison">Binary layout ↗</a></p><figure><a href="site/thickness.png" target="_blank" rel="noopener"><img src="site/thickness.png" alt="The wall check found 145 faces below 1.2 mm on this 120 mm print. Select a connected area or inspect each marker." loading="lazy"></a><figcaption>The wall check found 145 faces below 1.2 mm on this 120 mm print. Select a connected area or inspect each marker. <a href="site/thickness.png">Full size ↗</a></figcaption></figure>
+</section>
+</div></div>
+</main>
+<footer class="wrap"><b>trellis.cpp &nbsp; / &nbsp; 0.9.0</b><a href="https://github.com/pwilkin/trellis.cpp/releases">Releases ↗</a><a href="https://github.com/pwilkin/trellis.cpp/tree/main/docs/spec">Specifications ↗</a><a href="#main">Back to top ↑</a></footer>
+</body></html>

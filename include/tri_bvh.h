@@ -19,6 +19,8 @@ public:
 
     static TriBvh build(const float* verts, int64_t V, const int32_t* faces, int64_t F);
 
+    // Update bounds after moving vertices. Indices and vertex count must be unchanged.
+    void refit(const float* verts);
     Hit closest(const float p[3], float max_dist = 1e30f) const;
     using PointFilter = bool (*)(void *, int32_t, const float[3]);
     Hit closest_filtered(const float p[3], PointFilter accept, void *context, float max_dist) const;

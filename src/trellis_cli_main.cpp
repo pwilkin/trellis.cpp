@@ -1,5 +1,7 @@
 // Thin CLI entry point: parse args, then run the shared trellis_run() pipeline.
 #include "trellis_args.h"
+#include "print_cli.h"
+#include <cstring>
 #include "trellis_run.h"
 #include <cstdio>
 #include <exception>
@@ -25,6 +27,7 @@ int main(int argc, char** argv) {
     // Keep stage progress visible when stdout is redirected to a file or pipe.
     setvbuf(stdout, nullptr, _IONBF, 0);
 
+    if (argc>1 && std::strcmp(argv[1],"print")==0) return trellis::print_main(argc-1,argv+1);
     trellis::TrellisParams p;
     if (!trellis::parse_args(argc, argv, p)) {
         trellis::print_usage(argv[0], /*server=*/false);

@@ -11,8 +11,6 @@ set -euo pipefail
 REPO="pwilkin/trellis.cpp"
 REL_BASE="https://github.com/${REPO}/releases/latest/download"
 HF_BASE="https://huggingface.co/ilintar/trellis2-gguf/resolve/main"
-# shape_enc.gguf (--refine-mesh --refine-coords encoder) is optional and not in the published set:
-# convert it locally with tools/convert.py shape_enc. Without it --refine-mesh uses voxel coords.
 MODELS=(birefnet.gguf dinov3.gguf ss_flow.gguf ss_dec.gguf \
         shape_flow_512.gguf shape_flow_1024.gguf shape_dec.gguf \
         tex_flow_512.gguf tex_flow_1024.gguf tex_dec.gguf)
@@ -66,7 +64,7 @@ case "$QUANT" in
   "")   WEIGHTS_LABEL="f16 (~16.5 GB)";;
   q8)   WEIGHTS_LABEL="Q8 (~9.5 GB, near-lossless)";;
   q4)   WEIGHTS_LABEL="Q4 (~6 GB, slight quality loss)";;
-  *)    die "invalid --quant: $QUANT (use q8 or q4)";;
+  *)    echo "invalid --quant: $QUANT (use q8 or q4)" >&2; exit 1;;
 esac
 
 # ---- logging ---------------------------------------------------------------
@@ -134,10 +132,12 @@ download() {
 log "downloading trellis-server ($BACKEND) runtime"
 mkdir -p "$RUNTIME_DIR"
 BUNDLE="trellis-${BACKEND}-linux-x64.tar.gz"
-TMP_BUNDLE="$(mktemp)"
+TMP_BUNDLE="$(mktemp "$DEST/.runtime.XXXXXXXX")"
+trap 'rm -f "$TMP_BUNDLE"' EXIT
 download "${REL_BASE}/${BUNDLE}" "$TMP_BUNDLE"
 tar -C "$RUNTIME_DIR" -xzf "$TMP_BUNDLE"
 rm -f "$TMP_BUNDLE"
+trap - EXIT
 SERVER_BIN="$RUNTIME_DIR/trellis-server"
 [ -f "$SERVER_BIN" ] || die "trellis-server not found after extract"
 chmod +x "$SERVER_BIN" || true
@@ -156,6 +156,8 @@ else
   mkdir -p "$MODELS_DIR"
   # ${QUANT:+$QUANT/} -> "q8/" or "q4/" when set, empty for f16.
   for m in "${MODELS[@]}"; do download "${HF_BASE}/${QUANT:+$QUANT/}${m}" "$MODELS_DIR/${m}"; done
+  # The encoder is shared by all quantizations.
+  download "$HF_BASE/shape_enc.gguf" "$MODELS_DIR/shape_enc.gguf"
 fi
 
 # ---- 3. desktop app --------------------------------------------------------
@@ -191,5 +193,7 @@ JSON
 info "config: $CONFIG_DIR/config.json"
 
 echo
-log "${c_g}done${c_0} — launch Trellis Studio${SKIP_MODELS:+ (add your models dir in Settings)}."
-[ -f "$DEST/Trellis Studio.AppImage" ] && info "run: \"$DEST/Trellis Studio.AppImage\""
+log "Runtime installed in $RUNTIME_DIR"
+if [ -f "$DEST/Trellis Studio.AppImage" ]; then
+  info "run: \"$DEST/Trellis Studio.AppImage\""
+fi

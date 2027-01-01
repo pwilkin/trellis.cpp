@@ -142,6 +142,20 @@ struct TrellisParams {
     int         refine_coords  = -1; // --refine-coords auto|encoder|voxel (-1 auto, 0 voxel, 1 encoder)
     bool        refine_restore = true;  // --refine-restore-transform on|off
 
+    std::string edit_mesh, edit_region, edit_mask, edit_source_image, edit_source_ss;
+    bool edit_uploaded = false; // reject external buffer references in HTTP uploads
+    bool edit_no_kv = false;
+    bool cache_edit_inversion = false;  // Local server worker only.
+    bool edit_local_texture = false;
+    bool edit_splice = false;
+    bool transfer_material() const { return edit_local_texture || edit_splice; }
+    bool has_edit_options() const {
+        return !edit_mesh.empty() || !edit_region.empty() || !edit_mask.empty() || edit_preserve || edit_blend != -1.f ||
+               !edit_source_image.empty() || !edit_source_ss.empty() || edit_no_kv || transfer_material();
+    }
+    float edit_blend = -1.f;   // fraction of longest side, -1 selects the mode default
+    bool edit_preserve = false;  // deform a static GLB and keep its UVs and material
+
     // ---- arbitrary mesh PBR texturing (--texture-mesh) ----
     std::string texture_mesh;        // input mesh (.glb/.gltf/.obj/.ply) to texture with TRELLIS.2
 

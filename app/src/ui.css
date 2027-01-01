@@ -143,6 +143,16 @@ body {
 }
 .ctl select:focus, .ctl input:focus { outline: none; border-color: var(--accent); }
 .ctl select option { background: var(--panel-2); color: var(--text); }
+/* WebKitGTK otherwise paints a light native button behind the light text. */
+.ctl select, .vrow select {
+  appearance: none;
+  padding-right: 24px;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%),
+                    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-size: 5px 5px;
+  background-position: right 13px center, right 8px center;
+  background-repeat: no-repeat;
+}
 .ctl-group { display: flex; flex-direction: column; gap: 8px; }
 .ctl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .ctl-check {
@@ -253,3 +263,100 @@ body {
 }
 .toast.err { border-left-color: var(--err); }
 .toast.ok { border-left-color: var(--ok); }
+
+/* Local mesh editor */
+#target-label, #edit-fields, #edit-panel { font-size: 12px; }
+#edit-fields .ctl-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+#edit-fields input:not([type=checkbox]), #edit-fields select { min-width: 0; width: 100%; }
+#edit-fields input[type=file] { font-size: 11px; }
+#edit-fields .adv > * + * { margin-top: 8px; }
+#edit-fields .muted, #edit-instruction { color: #b6bfd1; }
+#edit-message { overflow-wrap: anywhere; }
+.editing .dropzone { aspect-ratio: auto; height: 122px; }
+.editing #ctl-model { border-color: var(--accent); }
+.editing #generate-btn { position: sticky; bottom: 0; z-index: 2; box-shadow: 0 0 0 6px var(--panel); }
+.editing #generate-btn:disabled { opacity: 1; background: #394662; color: #c0c9d9; }
+.editing:has(#progress:not(.hidden)) #generate-btn { display:none; }
+.editing #progress { position:sticky;bottom:0;background:var(--panel);box-shadow:0 0 0 6px var(--panel); }
+#edit-panel { display:flex; flex:1; min-height:0; flex-direction:column; }
+.edit-tools { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:10px 12px; }
+.edit-tools button[aria-pressed=true] { border-color:#ffb558; color:#ffc579; background:#3c3024; }
+.edit-tools label { display:flex; align-items:center; gap:5px; }
+.edit-tools input { width:92px; accent-color:#ffb558; }
+#edit-count { color:#ffc579; margin-right:auto; }
+#edit-instruction { padding:0 12px 10px; min-height:2.6em; }
+#edit-stage { flex:1; min-height:0; position:relative; overflow:hidden; background:radial-gradient(ellipse at center,#252f40,#10151f); }
+#edit-canvas { width:100%;height:100%;touch-action:none;display:block;cursor:grab; }
+#edit-loading { position:absolute; inset:0; display:grid; place-items:center; text-align:center; padding:24px; }
+#edit-loading:empty { display:none; }
+#edit-cursor { pointer-events:none; position:absolute; border:1px solid white; box-shadow:0 0 0 1px #0008; border-radius:50%; transform:translate(-50%,-50%); }
+@media(max-width:780px) {
+  .editing { flex-direction:column; overflow:auto; }
+  .editing .panel-left { width:100%; flex:0 0 42%; }
+  .editing .viewer-panel { flex:1 0 380px; }
+  .editing .edit-tools { gap:5px; padding:6px; }
+  .editing .edit-tools button { font-size:12px; padding:5px; }
+}
+
+.viewer-toolbar { flex-wrap: wrap; }
+#print-dialog { padding: 0; color: var(--text); max-height: 92vh; overflow: auto; }
+#print-dialog::backdrop { background: #07090caa; }
+#print-dialog .ctl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#print-dialog .primary { width: auto; margin: 0; }
+#print-source, #print-status { overflow-wrap: anywhere; font-size: 13px; white-space: pre-line; }
+#print-status.warn { color: var(--warn); }
+#print-status.error { color: var(--err); }
+#print-dialog:has(#wall-map:not([hidden])) { width: 1160px; }
+#print-body:has(#wall-map:not([hidden])) {
+  display: grid;
+  grid-template-columns: minmax(340px, 38%) minmax(0, 1fr);
+}
+#print-body:has(#wall-map:not([hidden])) #print-form {
+  max-height: calc(92vh - 60px);
+  overflow-y: auto;
+}
+#print-form .modal-actions { position: sticky; bottom: -16px; padding: 10px 0; background: var(--panel); }
+#wall-map:not([hidden]) {
+  display: flex; flex-direction: column; padding: 16px; gap: 10px;
+  border-left: 1px solid var(--border); font-size: 13px;
+}
+.wall-header, .wall-nav, .wall-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.wall-header strong { font-size: 16px; margin-right: auto; }
+#wall-canvas {
+  width: 100%; height: clamp(240px, 48vh, 640px); flex: 1 0 auto; border-radius: 8px;
+  background: radial-gradient(ellipse, #273141, #10141c); cursor: grab; touch-action: none;
+}
+#wall-canvas:active { cursor: grabbing; }
+.wall-legend { font-size: 12px; column-gap: 16px; }
+.wall-legend span::before {
+  content: ""; display: inline-block; width: 10px; height: 10px;
+  border-radius: 50%; margin-right: 5px; background: #9ab6d4;
+}
+#wall-low::before { background: #ff4148; }
+#wall-near::before { background: #ffbb39; }
+#wall-focus, #wall-readout { font-variant-numeric: tabular-nums; }
+#wall-controls { line-height: 1.4; }
+@media (max-width: 900px), (max-height: 670px) {
+  #print-body:has(#wall-map:not([hidden])) { display: flex; flex-direction: column-reverse; }
+  #print-body:has(#wall-map:not([hidden])) #print-form { max-height: none; }
+  #wall-map:not([hidden]) { border-left: none; border-bottom: 1px solid var(--border); }
+}
+.wall-nav[hidden] { display: none; }
+#wall-selection { color: #47f3ce; }
+#wall-area, #wall-selection { margin-right: auto; font-variant-numeric: tabular-nums; }
+#wall-message { color: #b6d2ff; }
+#wall-apply:enabled { background: var(--accent-2); color: white; }
+#wall-map .tool-btn { padding: 5px 9px; }
+#wall-map:not([hidden]) { gap: 8px; }
+#print-dialog #wall-canvas { height: clamp(180px, calc(92vh - 414px), 580px); }
+
+#wall-compare button[aria-pressed="true"] { background: #badbff; color: #142438; }
+#wall-delta, #wall-limit { font-variant-numeric: tabular-nums; }
+#wall-delta { margin-left: auto; color: #badbff; }
+#wall-strength { flex: 1 1 100px; min-width: 80px; cursor: pointer; accent-color: #80b8ff; }
+#wall-map.motion #wall-low::before { background: #42dbe6; }
+#wall-map.motion #wall-near::before { background: #ff71bc; }
+#wall-map.motion #wall-neutral::before { background: #62778e; }
+#print-dialog #wall-map:has(#wall-compare:not([hidden])) #wall-canvas {
+  height: clamp(180px, calc(92vh - 500px), 580px);
+}

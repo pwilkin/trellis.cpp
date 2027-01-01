@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Command line · trellis.cpp</title>
+<meta name="description" content="Options for trellis-cli, trellis-server and trellis-print.">
+<link rel="stylesheet" href="site/styles.css">
+<script defer src="site/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap bar">
+<a class="brand" href="index.html"><svg viewBox="0 0 36 38" aria-hidden="true"><path d="M18 2 34 11V28L18 36 2 28V11Z M2 11 18 20 34 11 M18 20V36 M10 7 26 15V32 M26 7 10 15V32 M2 19 18 28 34 19" fill="none" stroke="currentColor" stroke-width="2"/></svg>trellis.cpp</a>
+<nav aria-label="Main"><a href="index.html">Overview</a><a href="install.html">Install</a><a href="cli.html" aria-current="page">CLI</a><a href="server.html">Server API</a></nav><a class="git" href="https://github.com/pwilkin/trellis.cpp">GitHub ↗</a>
+</div></header>
+<main id="main" class="wrap">
+<div class="lead"><div class="label">Reference &nbsp; / &nbsp; 0.9.0</div><h1>Command line</h1><p>Run trellis-cli with an input and output path. Use the print subcommand for a mesh you already have.</p></div>
+<div class="layout"><aside><label hidden>Filter options<input type="search" placeholder="Type a name or value"></label><output aria-live="polite"></output><nav aria-label="On this page"><a href="#basics">Input and sampling</a><a href="#views">Multiple views</a><a href="#models">Models and texturing</a><a href="#edit">Refine or edit</a><a href="#export">Mesh and materials</a><a href="#runtime">Runtime and server</a><a href="#print">Prepare for printing</a><a href="#tools">Postprocessing tools</a></nav></aside><div class="content">
+<section id="basics"><h2>Input and sampling</h2>
+<pre><code>trellis-cli front.png out.glb -m &quot;$MODELS&quot; --seed 42 --res 512</code></pre>
+<table><tbody>
+<tr><th scope="row"><code>-i, --image PATH</code></th><td>Input image or first positional argument.</td></tr>
+<tr><th scope="row"><code>-o, --output PATH</code></th><td>Output file or second positional argument. Default model.glb.</td></tr>
+<tr><th scope="row"><code>-m, --models DIR</code></th><td>Directory holding the GGUF files. Default models.</td></tr>
+<tr><th scope="row"><code>-h, --help</code></th><td>Show usage. Use trellis-cli print --help for printing.</td></tr>
+<tr><th scope="row"><code>-s, --seed N</code></th><td>Random seed. The default 0 picks a fresh seed.</td></tr>
+<tr><th scope="row"><code>--res N</code></th><td>Geometry resolution. 512, 1024 (default cascade) or 1536.</td></tr>
+<tr><th scope="row"><code>--steps N</code></th><td>Flow steps. Model default 12. Fewer steps trade detail for speed.</td></tr>
+<tr><th scope="row"><code>--max-tokens N</code></th><td>High-resolution token budget. Default 49152.</td></tr>
+<tr><th scope="row"><code>--gss F</code></th><td>Sparse structure guidance. Default 7.5.</td></tr>
+<tr><th scope="row"><code>--gsh F</code></th><td>Shape guidance. Default 7.5.</td></tr>
+<tr><th scope="row"><code>--bg-removal MODE</code></th><td>auto keeps an existing matte or tries BiRefNet if available. Use threshold for a white background or birefnet to require its weights.</td></tr>
+<tr><th scope="row"><code>--birefnet</code></th><td>Short form of --bg-removal birefnet.</td></tr>
+<tr><th scope="row"><code>--dump-bg</code></th><td>Write a separate cutout PNG beside the output.</td></tr>
+<tr><th scope="row"><code>--bg-only</code></th><td>Stop after saving the cutout.</td></tr>
+</tbody></table>
+</section>
+<section id="views"><h2>Multiple views</h2>
+<pre><code>trellis-cli front.png out.glb --view right.png:90 --view back.png:back</code></pre>
+<table><tbody>
+<tr><th scope="row"><code>--view PATH[:AZ[:EL]]</code></th><td>Repeat up to 12 images total. Give degrees or front (0), right (90), back (180), left (270), top or bottom. Positive elevation looks down. The main image faces front.</td></tr>
+<tr><th scope="row"><code>--blend-temp F</code></th><td>Softmax temperature for mixing views. Default 2.0.</td></tr>
+<tr><th scope="row"><code>--front-axis NAME</code></th><td>Front direction on the latent grid. Choose -y (default), +y, +x, -x, ref-z or ref-x.</td></tr>
+<tr><th scope="row"><code>--yaw-offset DEG</code></th><td>Add to all azimuths. Default 0.</td></tr>
+<tr><th scope="row"><code>--mv-stages LIST</code></th><td>Blend at all stages (default), none or a comma-separated subset of ss,shape,tex. Other stages use the first view.</td></tr>
+</tbody></table>
+</section>
+<section id="models"><h2>Models and texturing</h2>
+<pre><code>trellis-cli view.png textured.glb --texture-mesh prop.obj</code></pre>
+<table><tbody>
+<tr><th scope="row"><code>--model NAME</code></th><td>trellis (default), pixal3d or direct3d. Use TRELLIS.2 for multiple views, edits and refinement.</td></tr>
+<tr><th scope="row"><code>--texture-mesh PATH</code></th><td>Texture a GLB, glTF, OBJ or PLY from one image. Needs shape_enc.gguf and texture weights.</td></tr>
+<tr><th scope="row"><code>--direct3d</code></th><td>Alias for --model direct3d.</td></tr>
+<tr><th scope="row"><code>--coarse-mesh PATH</code></th><td>Supply a starting mesh to Direct3D-V3. By default TRELLIS.2 makes it.</td></tr>
+<tr><th scope="row"><code>--geom-image PATH</code></th><td>Condition Direct3D-V3 geometry on a different image from the texture.</td></tr>
+<tr><th scope="row"><code>--d3d-steps N</code></th><td>Direct3D-V3 sampling steps. Default 10.</td></tr>
+<tr><th scope="row"><code>--d3d-cfg F</code></th><td>Direct3D-V3 guidance. Default 7.</td></tr>
+<tr><th scope="row"><code>--d3d-max-tokens N</code></th><td>Active 8³ patches per stage. Default 20000.</td></tr>
+<tr><th scope="row"><code>--fov DEG</code></th><td>Pixal3D horizontal field of view. Default 49.13°. Set this manually if the silhouette drifts.</td></tr>
+<tr><th scope="row"><code>--mesh-scale F</code></th><td>Pixal3D object scale in the unit grid. Default 1.</td></tr>
+<tr><th scope="row"><code>--extend-pixel N</code></th><td>Extend the Pixal3D camera border in pixels of a 512 frame. Default 0.</td></tr>
+<tr><th scope="row"><code>--no-naf</code></th><td>Skip Pixal3D guided upsampling. This loses the high-frequency projection branch.</td></tr>
+</tbody></table>
+</section>
+<section id="edit"><h2>Refine or edit</h2>
+<pre><code>trellis-cli target.png changed.glb --edit-mesh source.glb --edit-region top:0.25 --edit-preserve</code></pre>
+<p>Refine the whole mesh or select one region for editing. Editing needs shape_enc.gguf. Regular regeneration may move surfaces outside the selection. See the <a href="https://github.com/pwilkin/trellis.cpp/blob/main/docs/spec/32-localized-edit.md">input restrictions and mask format</a>.</p><table><tbody>
+<tr><th scope="row"><code>--refine-mesh PATH</code></th><td>Use an existing mesh to place shape samples. Skip structure and low-resolution generation.</td></tr>
+<tr><th scope="row"><code>--refine-coords MODE</code></th><td>auto uses the encoder if present, otherwise voxels. Force encoder or voxel.</td></tr>
+<tr><th scope="row"><code>--refine-restore-transform on/off</code></th><td>Restore input position and scale. Default on.</td></tr>
+<tr><th scope="row"><code>--edit-mesh PATH</code></th><td>Source mesh. Give a target view and exactly one region or mask.</td></tr>
+<tr><th scope="row"><code>--edit-region SPEC</code></th><td>top, bottom, left, right, front or back with optional :fraction (default 0.3), or xmin,ymin,zmin,xmax,ymax,zmax in source axes. Y up, +Z front.</td></tr>
+<tr><th scope="row"><code>--edit-mask PATH</code></th><td>Studio mask. Exactly 96³ bytes, 0 to protect and 1 to edit, X varying fastest.</td></tr>
+<tr><th scope="row"><code>--edit-blend F</code></th><td>Transition inside the selection as a fraction of the longest side. 0–0.5, 0 for a hard boundary. Regeneration defaults to 0.10.</td></tr>
+<tr><th scope="row"><code>--edit-source-image PATH</code></th><td>Original view for shape inversion and reuse of self-attention.</td></tr>
+<tr><th scope="row"><code>--edit-source-ss PATH</code></th><td>Also invert structure with a matching .ssc guide from tools/encode_edit_source.py. Requires the source image.</td></tr>
+<tr><th scope="row"><code>--edit-no-kv</code></th><td>Use source inversion without reusing attention. Requires the source image.</td></tr>
+<tr><th scope="row"><code>--edit-preserve</code></th><td>Deform a static GLB on its existing topology. Keep UVs and materials. Omit remesh, encoding and metadata overrides.</td></tr>
+<tr><th scope="row"><code>--edit-local-texture</code></th><td>Transfer source GLB colors, metallic and roughness outside a regenerated area and blend at its edge.</td></tr>
+<tr><th scope="row"><code>--edit-splice</code></th><td>Replace the interior and retain protected triangles and material. Requires compatible GLB boundaries, texture enabled, no normal map or WebP output.</td></tr>
+</tbody></table>
+<figure><a href="site/select.png" target="_blank" rel="noopener"><img src="site/select.png" alt="The orange mask isolates the helmet. The sword and shoulders stay outside the replacement." loading="lazy"></a><figcaption>The orange mask isolates the helmet. The sword and shoulders stay outside the replacement. <a href="site/select.png">Full size ↗</a></figcaption></figure>
+</section>
+<section id="export"><h2>Mesh and materials</h2>
+<table><tbody>
+<tr><th scope="row"><code>--no-texture</code></th><td>Skip texturing for geometry only.</td></tr>
+<tr><th scope="row"><code>--xatlas</code></th><td>Unwrap UV charts with xatlas (default).</td></tr>
+<tr><th scope="row"><code>--box-uv</code></th><td>Use faster box projection.</td></tr>
+<tr><th scope="row"><code>--band N</code></th><td>Remesh band width. Automatic by resolution, 1 at 512 and 2 at 1024.</td></tr>
+<tr><th scope="row"><code>--faces N</code></th><td>Target triangle count, at least 1000 or auto. Default 150000 at 512, otherwise 300000.</td></tr>
+<tr><th scope="row"><code>--decim GRID</code></th><td>Legacy clustering grid. Zero keeps the full mesh. Omit --faces.</td></tr>
+<tr><th scope="row"><code>--atlas PX, --tex PX</code></th><td>Texture atlas size, 256–8192 or auto. Defaults to 1024 at 512 and 2048 at 1024.</td></tr>
+<tr><th scope="row"><code>--tex-res N</code></th><td>512 or 1024 for the texture volume. Omit for automatic selection.</td></tr>
+<tr><th scope="row"><code>--webp on/off</code></th><td>Use WebP when available or PNG when off. WebP defaults on for ordinary generation in builds with WebP.</td></tr>
+<tr><th scope="row"><code>--normal-map on/off</code></th><td>Bake tangent-space normals from the dense surface. Default off.</td></tr>
+<tr><th scope="row"><code>--copyright TEXT</code></th><td>Set glTF asset copyright metadata.</td></tr>
+<tr><th scope="row"><code>--retopo GRID FIRST FINAL</code></th><td>Optional quad export. Grid 512, 1024 or 1536. First face count ≥0, final count &gt;0. Requires a retopology build and textures.</td></tr>
+<tr><th scope="row"><code>--retopo-atlas PX</code></th><td>Quad atlas 1024, 2048 or 4096 (default).</td></tr>
+<tr><th scope="row"><code>--retopo-no-weld-fill</code></th><td>Skip the first weld and hole fill.</td></tr>
+<tr><th scope="row"><code>--retopo-dual-pbr</code></th><td>Decode 1024 material data for quads alongside --tex-res 512. Use TRELLIS.2 at 1024, Direct3D-V3 or mesh texturing.</td></tr>
+<tr><th scope="row"><code>--retopo-workdir DIR</code></th><td>Storage for large temporary meshes. Default .codex/retopo/runs.</td></tr>
+</tbody></table>
+</section>
+<section id="runtime"><h2>Runtime and server</h2>
+<p><a href="server.html">trellis-server</a> shares the generation defaults and device options. Set host and port at launch. Submit input files, edits and print settings with each request.</p><table><tbody>
+<tr><th scope="row"><code>--host ADDRESS</code></th><td>Server bind address. Default 127.0.0.1.</td></tr>
+<tr><th scope="row"><code>--port N</code></th><td>Server TCP port. Default 8080.</td></tr>
+<tr><th scope="row"><code>--backend NAME</code></th><td>Choose a compiled GGML backend, such as CPU, Vulkan or HTP. Default automatic. Build trellis-devices to list devices.</td></tr>
+<tr><th scope="row"><code>--gpu N</code></th><td>Device index, default 0. A negative value selects CPU.</td></tr>
+<tr><th scope="row"><code>--require-gpu</code></th><td>Fail if the requested GPU cannot be used.</td></tr>
+<tr><th scope="row"><code>-t, --threads N</code></th><td>CPU threads. Default all cores.</td></tr>
+<tr><th scope="row"><code>--sched on/off</code></th><td>Schedule unsupported operations on another backend. Default on for non-CPU devices. Required for HTP.</td></tr>
+<tr><th scope="row"><code>--vulkan-fallback</code></th><td>For HTP, try Vulkan before the CPU.</td></tr>
+<tr><th scope="row"><code>--no-vulkan-fallback</code></th><td>Skip Vulkan fallback even if the environment enables it.</td></tr>
+<tr><th scope="row"><code>--f32</code></th><td>Use float32 for sparse convolutions.</td></tr>
+<tr><th scope="row"><code>--fa-fast</code></th><td>Use float16 keys and values with fast accumulation. Default on HTP.</td></tr>
+<tr><th scope="row"><code>--fa-f32</code></th><td>Use bfloat16 keys and values with float32 accumulation.</td></tr>
+<tr><th scope="row"><code>--no-fa</code></th><td>Disable FlashAttention.</td></tr>
+<tr><th scope="row"><code>-v, --verbose</code></th><td>Show timings, graph sizes and progress during long computations.</td></tr>
+<tr><th scope="row"><code>--dump-post PATH</code></th><td>Save decoded geometry and sparse material data and exit before export. Replay with post-replay.</td></tr>
+<tr><th scope="row"><code>--voxply</code></th><td>Also save the voxel point cloud as PLY.</td></tr>
+<tr><th scope="row"><code>--dump-slat</code></th><td>Save the structured latent for debugging.</td></tr>
+</tbody></table>
+</section>
+<section id="print"><h2>Prepare for printing</h2>
+<pre><code>trellis-cli print source.glb after.stl --preserve-detail --regions all --region-strength auto --before before.stl --faces-csv faces.csv</code></pre>
+<p><code>trellis-print INPUT OUTPUT [options]</code> takes the same arguments. Start with a Y-up mesh. Output is a Z-up binary STL in millimetres. Keep all paths distinct. The JSON statistics describe estimates, so check the result in your slicer.</p><table><tbody>
+<tr><th scope="row"><code>--help</code></th><td>Show print usage.</td></tr>
+<tr><th scope="row"><code>--height-mm H</code></th><td>Finished height, 1–5000 mm. Default 120.</td></tr>
+<tr><th scope="row"><code>--wall-mm W</code></th><td>Warn below this thickness, 0.01–100 mm. Default 1.2.</td></tr>
+<tr><th scope="row"><code>--grid N</code></th><td>Cells on the longest side, 64–384. Default 256.</td></tr>
+<tr><th scope="row"><code>--close-radius N</code></th><td>Closing radius in cells, 0–5. Default 1.</td></tr>
+<tr><th scope="row"><code>--largest-only</code></th><td>Discard all but the largest connected part.</td></tr>
+<tr><th scope="row"><code>--reinforce</code></th><td>Thicken the solid globally. Choose just one reinforcement mode.</td></tr>
+<tr><th scope="row"><code>--reinforce-thin</code></th><td>Strengthen thin areas locally.</td></tr>
+<tr><th scope="row"><code>--preserve-detail</code></th><td>Strengthen thin areas and recover surface detail. Default smoothing in this mode is 3.</td></tr>
+<tr><th scope="row"><code>--smooth N</code></th><td>Smoothing passes, 0–5. Default 0 outside detail mode.</td></tr>
+<tr><th scope="row"><code>--regions SPEC</code></th><td>Select connected warning areas by size. Choose all, largest, top:N or IDs such as 1,3. Omit when using a mask.</td></tr>
+<tr><th scope="row"><code>--region-base PATH</code></th><td>Exact prepared STL for a custom selection. Pair with --region-mask.</td></tr>
+<tr><th scope="row"><code>--region-mask PATH</code></th><td>One byte per triangle in the prepared STL. Set 1 for selected flagged faces, 0 elsewhere.</td></tr>
+<tr><th scope="row"><code>--region-strength VALUE</code></th><td>With a selection, choose 20–180 percent (default 100) or auto per region.</td></tr>
+<tr><th scope="row"><code>--before PATH</code></th><td>Save the prepared STL before regional changes.</td></tr>
+<tr><th scope="row"><code>--wall-map PATH</code></th><td>Save the final wall map.</td></tr>
+<tr><th scope="row"><code>--before-map PATH</code></th><td>Save the baseline wall map.</td></tr>
+<tr><th scope="row"><code>--regions-json PATH</code></th><td>Write measurements by connected region as JSON.</td></tr>
+<tr><th scope="row"><code>--faces-csv PATH</code></th><td>Write per-face readings as CSV.</td></tr>
+<tr><th scope="row"><code>--displacement-ply PATH</code></th><td>Write a PLY overlay showing movement.</td></tr>
+<tr><th scope="row"><code>--comparison PATH</code></th><td>Save the full binary comparison with both maps and region data.</td></tr>
+<tr><th scope="row"><code>--server URL</code></th><td>Use a running server for print preparation, e.g. http://127.0.0.1:8080. Default local CPU.</td></tr>
+</tbody></table>
+<figure><a href="site/cut.png" target="_blank" rel="noopener"><img src="site/cut.png" alt="A section through the point of greatest movement reveals where reinforcement changed the surface." loading="lazy"></a><figcaption>A section through the point of greatest movement reveals where reinforcement changed the surface. <a href="site/cut.png">Full size ↗</a></figcaption></figure>
+</section>
+<section id="tools"><h2>Postprocessing tools</h2>
+<p>Build <code>post-replay</code> separately to process a saved --dump-post file or triangle OBJ. Optional quad stages require the matching build. Use the same UV, face, atlas, clustering and band controls as in the main CLI.</p><pre><code>post-replay source.post out.glb --faces 50000 --atlas 1024</code></pre>
+<table><tbody>
+<tr><th scope="row"><code>--box-uv, --faces N, --atlas PX, --decim GRID, --band N</code></th><td>Projection, simplification, texture size, clustering and remesh band.</td></tr>
+<tr><th scope="row"><code>--no-weld, --no-fill</code></th><td>Skip vertex welding or hole filling.</td></tr>
+<tr><th scope="row"><code>--no-bake</code></th><td>Skip texture baking.</td></tr>
+<tr><th scope="row"><code>--no-remesh, --no-snap</code></th><td>Skip remeshing or surface snapping.</td></tr>
+<tr><th scope="row"><code>--geometry-res N</code></th><td>512, 1024 or 1536.</td></tr>
+<tr><th scope="row"><code>--keep-components</code></th><td>Retain separate components.</td></tr>
+<tr><th scope="row"><code>--shape-flips, --shape-smooth</code></th><td>Enable edge flips or vertex smoothing.</td></tr>
+<tr><th scope="row"><code>--shape-min-angle DEG</code></th><td>Positive minimum angle up to 30°.</td></tr>
+<tr><th scope="row"><code>--shape-max-move F</code></th><td>Positive movement limit up to 0.01.</td></tr>
+<tr><th scope="row"><code>--dump-geometry PATH, --dump-geometry-post PATH</code></th><td>Write geometry as OBJ or POST data.</td></tr>
+<tr><th scope="row"><code>--quad-match-output PATH, --quad-safe-output PATH</code></th><td>Write matched or checked mixed geometry.</td></tr>
+<tr><th scope="row"><code>--quad-refine-output PATH</code></th><td>Write refined quads.</td></tr>
+<tr><th scope="row"><code>--quad-refine-forced PATH, --quad-refine-seed PATH</code></th><td>Read forced IDs or seed edges.</td></tr>
+<tr><th scope="row"><code>--quad-refine-qualified</code></th><td>Use qualified refinement.</td></tr>
+<tr><th scope="row"><code>--quad-repair-source PATH</code></th><td>Read a source POST for repair.</td></tr>
+<tr><th scope="row"><code>--quad-source-cover-output PATH</code></th><td>Write the selected source cover.</td></tr>
+</tbody></table>
+<p>Use <code>trellis-retopo-atlas</code> for a textured quad result. Brackets indicate optional arguments.</p><pre><code>trellis-retopo-atlas SOURCE.post QUADS.obj OUTPUT.glb [ATLAS]
+trellis-retopo-atlas --from-post SOURCE.post OUTPUT.glb GRID FIRST FINAL [ATLAS] [--no-weld-fill]
+trellis-retopo-atlas --from-prepared PREPARED.post SOURCE.post OUTPUT.glb [ATLAS]</code></pre>
+<table><tbody>
+<tr><th scope="row"><code>--from-post</code></th><td>Start with the raw POST dump, grid and face targets.</td></tr>
+<tr><th scope="row"><code>--from-prepared</code></th><td>Provide the prepared mesh and original source for baking.</td></tr>
+<tr><th scope="row"><code>--no-weld-fill</code></th><td>With --from-post and an explicit atlas size, omit initial welding and filling.</td></tr>
+</tbody></table>
+</section>
+</div></div>
+</main>
+<footer class="wrap"><b>trellis.cpp &nbsp; / &nbsp; 0.9.0</b><a href="https://github.com/pwilkin/trellis.cpp/releases">Releases ↗</a><a href="https://github.com/pwilkin/trellis.cpp/tree/main/docs/spec">Specifications ↗</a><a href="#main">Back to top ↑</a></footer>
+</body></html>
