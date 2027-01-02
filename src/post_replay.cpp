@@ -4,7 +4,7 @@
 // post-processing.
 //
 //   post-replay <dump.bin|triangles.obj> <out.glb> [--box-uv] [--faces N] [--atlas T]
-//               [--decim GRID] [--no-weld] [--no-fill]
+//               [--decim GRID] [--no-weld] [--no-fill] [--exterior]
 //               [--keep-components] [--dump-geometry mesh.obj]
 //               [--quad-match-output mesh.obj | --quad-safe-output mesh.obj]
 //               [--quad-refine-output quads.obj] [--quad-refine-forced ids.txt]
@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
     bool quad_refine_qualified = false;
     bool quad_match_safe = false;
     bool boxuv = false, do_weld = true, do_fill = true, do_bake = true, do_remesh = true, do_snap = true;
-    bool keep_components = false, shape_flips = false, shape_smooth = false;
+    bool keep_components = false, shape_flips = false, shape_smooth = false, exterior = false;
     float shape_min_angle = 1.0f;
     float shape_max_move = 0.001f;
     int band = 1;
@@ -94,6 +94,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-weld") do_weld = false;
         else if (a == "--no-fill") do_fill = false;
         else if (a == "--no-bake") do_bake = false;
+        else if (a == "--exterior") exterior = true;
         else if (a == "--no-remesh") do_remesh = false;
         else if (a == "--band" && i+1 < argc) band = atoi(argv[++i]);
         else if (a == "--geometry-res" && i+1 < argc) {
@@ -146,6 +147,10 @@ int main(int argc, char** argv) {
         else if (a == "--quad-repair-source" && i+1 < argc) quad_repair_source = argv[++i];
         else if (a == "--quad-source-cover-output" && i+1 < argc) quad_source_cover_dump = argv[++i];
         else { fprintf(stderr, "unknown or incomplete option: %s\n", a.c_str()); return 1; }
+    }
+    if (exterior && (!do_remesh || band < 1)) {
+        fprintf(stderr, "--exterior requires remeshing with a positive band width\n");
+        return 1;
     }
     if ((quad_refine_dump && !quad_match_dump) ||
         ((quad_refine_forced || quad_refine_seed || quad_refine_qualified) && !quad_refine_dump)) {
@@ -216,6 +221,10 @@ int main(int argc, char** argv) {
         if (fread(pbr6.data(),4,pbr6.size(),f) != pbr6.size()) return 1;
         fclose(f);
     }
+    if (exterior && band > geometry_res) {
+        fprintf(stderr, "--band exceeds the exterior remesh resolution\n");
+        return 1;
+    }
     printf("loaded: V=%d F=%d voxels=%d pbr_res=%d geometry_res=%d\n", V, F, Mv, res, geometry_res);
 
     double t = now();
@@ -232,7 +241,7 @@ int main(int argc, char** argv) {
     trellis::Mesh rm;
     if (do_remesh) {
         rm = trellis::remesh_narrow_band_dc(verts.data(), (int64_t)verts.size()/3,
-                                            faces.data(), (int64_t)faces.size()/3, bvh, geometry_res, band);
+                                            faces.data(), (int64_t)faces.size()/3, bvh, geometry_res, band, 0.0f, exterior);
         printf("  [remesh %.1fs]\n", now()-t); t = now();
         audit("remesh", rm.faces);
         // match the CLI: clean degenerates/unify winding, drop floater components
@@ -254,9 +263,9 @@ int main(int argc, char** argv) {
     else if (decim == 0) { dv = sverts; df = sfaces; }
     else {
         // match the CLI: faithful QEM port (not the old meshopt/FQMS decimate_simplify)
-        trellis::decimate_qem(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3, faces_target, dv, df);
+        trellis::decimate_qem(sverts, (int)sverts.size()/3, sfaces, (int)sfaces.size()/3, faces_target, dv, df, exterior);
         audit("decimate_qem", df);
-        if (!std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") &&
+        if (!exterior && !std::getenv("TRELLIS_QEM_PRESERVE_TOPOLOGY") &&
             !std::getenv("TRELLIS_QEM_COLLISION_GUARD")) {
             if (do_weld) {
                 trellis::weld_vertices(dv, df, nullptr, 1.0f / ((float)geometry_res * 8.0f));

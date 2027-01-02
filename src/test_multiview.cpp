@@ -261,6 +261,10 @@ static void test_cli() {
 
     TrellisParams p, base;
     CHECK(parse({ "a.png", "o.glb" }, base), "plain parse");
+    CHECK(!base.exterior, "exterior must be opt-in");
+    CHECK(parse({ "a.png", "o.glb", "--exterior" }, p) && p.exterior, "exterior remesh");
+    CHECK(!parse({ "a.png", "o.glb", "--no-texture", "--exterior" }, p), "exterior needs textured remesh");
+    CHECK(!parse({ "a.png", "o.glb", "--retopo", "512", "0", "5000", "--exterior" }, p), "retopo bypasses DC");
     CHECK(base.views.empty() && base.blend_temp == 2.0f && base.front_axis == "-y" && base.mv_stages == 7u,
           "defaults changed");
     vector<ViewSpec> vs; string err;
